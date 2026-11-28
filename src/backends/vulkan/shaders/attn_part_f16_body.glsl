@@ -1,4 +1,6 @@
+#ifndef KV_Q8
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#endif
 #extension GL_EXT_control_flow_attributes : enable
 #include "vk_limits.h"
 
@@ -22,7 +24,13 @@
  * scale with it. PART_WG / PART_MAX_HD (default VK_ATTN_PART_WG /
  * VK_ATTN_PART_MAX_HEAD_DIM) and KV_F32 (an F32 cache) let the _mla
  * variants (#504) serve absorbed MLA's 576-dim head, whose 144 dim slices
- * need more lanes than 128, from either cache. Wider costs more than the K/V re-reads it saves (RTX 2080
+ * need more lanes than 128, from either cache.
+ *
+ * KV_Q8 (#613): the INT8 cache, or with bit 0 of flags the INT4 one (V two
+ * signed nibbles a byte), bound as words with their per-row scales, in
+ * attention_q8.comp's arithmetic: the q-heads are quantized to int8 as there,
+ * a score is the exact integer dot (float sums of integers below 2^24) times
+ * the two scales, a V row is dequantized as it is read. Wider costs more than the K/V re-reads it saves (RTX 2080
  * Ti, 3072 keys): a 4-wide variant serving Qwen3's 2-head groups ran 10 %
  * slower than the 2-wide one, an 8-wide one 1.8x slower, and Gemma 4's
  * 8-head group runs 1.4x faster as two batches of 4 than as one of 8. */
@@ -37,7 +45,12 @@
 layout(local_size_x = PART_WG) in;
 
 layout(set = 0, binding = 0) readonly buffer Q { vec4 q4[]; };
-#ifdef KV_F32
+#if defined(KV_Q8)
+layout(set = 0, binding = 1) readonly buffer K { uint k4[]; };
+layout(set = 0, binding = 2) readonly buffer V { uint v4[]; };
+layout(set = 0, binding = 4) readonly buffer KC { float kc[]; };
+layout(set = 0, binding = 5) readonly buffer VC { float vc[]; };
+#elif defined(KV_F32)
 layout(set = 0, binding = 1) readonly buffer K { vec4 k4[]; };
 layout(set = 0, binding = 2) readonly buffer V { vec4 v4[]; };
 #else
@@ -61,6 +74,11 @@ layout(push_constant) uniform Push {
     uint v_offset;
     uint p_offset;
     uint n_spans;
+#ifdef KV_Q8
+    uint flags; /* bit 0: V in 4 bits */
+    uint kc_offset;
+    uint vc_offset;
+#endif
 } pc;
 
 const uint WG = PART_WG;
@@ -77,6 +95,13 @@ shared float red[GMAX * TMAX]; /* reduction scratch */
 shared float m_sh[GMAX];
 shared float l_sh[GMAX];
 shared float alpha_sh[GMAX];
+#ifdef KV_Q8
+shared float qs_sh[GMAX]; /* the q-heads' scales */
+
+vec4 bytes4(uint w) {
+    return vec4((ivec4(int(w)) << ivec4(24, 16, 8, 0)) >> 24);
+}
+#endif
 
 void main() {
     uint span = gl_WorkGroupID.x;
@@ -121,9 +146,27 @@ void main() {
 
     /* the batch's q-heads are contiguous in q */
     uint q_base4 = (pc.q_offset >> 2u) + h0 * hd4;
+#ifdef KV_Q8
+    if (lid < ng) {
+        vec4 m4 = vec4(0.0);
+        for (uint j = 0u; j < hd4; j++) {
+            m4 = max(m4, abs(q4[q_base4 + lid * hd4 + j]));
+        }
+        /* precise: see attention_q8.comp */
+        precise float sc = max(max(m4.x, m4.y), max(m4.z, m4.w)) / 127.0;
+        qs_sh[lid] = sc == 0.0 ? 1.0 : sc;
+    }
+    barrier();
+    for (uint i = lid; i < ng * hd4; i += WG) {
+        precise float q_inv = 1.0 / qs_sh[i / hd4];
+        precise vec4 qs = q4[q_base4 + i] * q_inv;
+        big[i] = roundEven(qs);
+    }
+#else
     for (uint i = lid; i < ng * hd4; i += WG) {
         big[i] = q4[q_base4 + i];
     }
+#endif
     if (lid < GMAX) {
         m_sh[lid] = NEG_INF;
         l_sh[lid] = 0.0;
@@ -137,8 +180,26 @@ void main() {
     uint npg = WG / hd4;
     uint vpg = lid / hd4;
     uint vsl = lid - vpg * hd4;
+#ifdef KV_Q8
+    /* words: one of an INT8 row a slice, half of one of a packed row */
+    bool nib = (pc.flags & 1u) != 0u;
+    uint k_head4 = pc.k_offset + kvh * hd4;
+    uint v_row4 = nib ? kv_row4 >> 1u : kv_row4;
+    uint v_head4 = pc.v_offset + (nib ? kvh * (hd4 >> 1u) + (vsl >> 1u) : kvh * hd4 + vsl);
+    uint v_sh = 16u * (vsl & 1u);
+    uint vc_head = pc.vc_offset + kvh;
+#define K_LOAD(idx) bytes4(k4[idx])
+#define V_LOAD(pos, idx)                                                              \
+    ((nib ? vec4((ivec4(int(v4[idx] >> v_sh)) << ivec4(28, 24, 20, 16)) >> 28)       \
+          : bytes4(v4[idx])) *                                                        \
+     vc[vc_head + (pos) * pc.n_kv_heads])
+#else
     uint k_head4 = (pc.k_offset >> 2u) + kvh * hd4;
-    uint v_head4 = (pc.v_offset >> 2u) + kvh * hd4;
+    uint v_row4 = kv_row4;
+    uint v_head4 = (pc.v_offset >> 2u) + kvh * hd4 + vsl;
+#define K_LOAD(idx) vec4(k4[idx])
+#define V_LOAD(pos, idx) vec4(v4[idx])
+#endif
 
     vec4 a[GMAX];
     [[unroll]] for (uint g = 0; g < GMAX; g++) {
@@ -160,7 +221,7 @@ void main() {
                 vec4 kk[UNR];
                 [[unroll]] for (uint u = 0; u < UNR; u++) {
                     uint i = i0 + u * lp;
-                    kk[u] = i < hd4 ? vec4(k4[kb + i]) : vec4(0.0);
+                    kk[u] = i < hd4 ? K_LOAD(kb + i) : vec4(0.0);
                 }
                 [[unroll]] for (uint u = 0; u < UNR; u++) {
                     uint i = min(i0 + u * lp, hd4 - 1u); /* kk[u] is 0 past hd4 */
@@ -185,6 +246,12 @@ void main() {
             for (uint j = 0; j < lp; j++) {
                 s += qk[g * WG + p * lp + j];
             }
+#ifdef KV_Q8
+            if (p < nn) {
+                precise float sq = s * qs_sh[g];
+                s = sq * kc[pc.kc_offset + (t0 + p) * pc.n_kv_heads + kvh];
+            }
+#endif
             s = p < nn ? s : NEG_INF;
             wsh[g * TMAX + p] = s;
             red[g * TMAX + p] = s;
@@ -232,12 +299,12 @@ void main() {
                     a[g] *= alpha_sh[g];
                 }
             }
-            uint vb = v_head4 + t0 * kv_row4 + vsl;
+            uint vb = v_head4 + t0 * v_row4;
             for (uint j0 = vpg; j0 < nn; j0 += UNR * npg) {
                 vec4 vv[UNR];
                 [[unroll]] for (uint u = 0; u < UNR; u++) {
                     uint j = j0 + u * npg;
-                    vv[u] = j < nn ? vec4(v4[vb + j * kv_row4]) : vec4(0.0);
+                    vv[u] = j < nn ? V_LOAD(t0 + j, vb + j * v_row4) : vec4(0.0);
                 }
                 [[unroll]] for (uint u = 0; u < UNR; u++) {
                     uint j = min(j0 + u * npg, nn - 1u); /* vv[u] is 0 past nn */

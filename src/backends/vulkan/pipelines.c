@@ -42,6 +42,7 @@
 #include "shaders/attn_part_f16_spv.h"
 #include "shaders/attn_part_f32_mla_spv.h"
 #include "shaders/attn_part_g2_f16_spv.h"
+#include "shaders/attn_part_q8_spv.h"
 #include "shaders/deltanet_conv_b_f32_spv.h"
 #include "shaders/deltanet_conv_f32_spv.h"
 #include "shaders/deltanet_delta_f32_spv.h"

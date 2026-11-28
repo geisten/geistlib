@@ -4379,6 +4379,96 @@ struct vk_attention_q8_push {
 static_assert(sizeof(struct vk_attention_q8_push) == sizeof(uint32_t[14]),
               "attention_q8.comp push block");
 
+/* attn_part_q8.comp's push block: attn_part_f16.comp's, then the INT8 fields. */
+struct vk_attn_part_q8_push {
+    struct vk_attn_part_push part;
+    uint32_t                 flags, kc_offset, vc_offset;
+};
+static_assert(sizeof(struct vk_attn_part_q8_push) == sizeof(uint32_t[16]),
+              "attn_part_q8.comp push block");
+
+/* One query row over the INT8 / INT4 cache as vk_attention serves it from
+ * the F16 one (#613): partials per span of the context into the x-ring, then
+ * attn_comb. `bi` and `acc` are attention_q8.comp's (Q, K, KC, V, VC, Out).
+ * false: nothing was dispatched and the direct kernel serves the call. */
+[[nodiscard]] static bool vk_attention_q8_decode(struct geist_backend              *be,
+                                                 const struct vk_attention_q8_push *p,
+                                                 const VkDescriptorBufferInfo       bi[static 6],
+                                                 const struct vk_access             acc[static 6],
+                                                 enum geist_status                 *status) {
+    struct vk_state *stt = be->state;
+    const uint32_t   qh = p->n_q_heads, kvh = p->n_kv_heads, hd = p->head_dim;
+    if (p->n_kv <= 192u || hd > VK_ATTN_PART_MAX_HEAD_DIM || (p->q_offset & 3u) != 0u ||
+        stt->pipes[VK_PIPE_ATTN_PART_Q8] == VK_NULL_HANDLE ||
+        stt->pipes[VK_PIPE_ATTN_COMB] == VK_NULL_HANDLE) {
+        return false;
+    }
+    /* keys [s_lo, s_end): the caller checked q_offset_abs < n_kv */
+    const uint32_t s_end = p->q_offset_abs + 1u;
+    const uint32_t s_lo  = p->sliding_window > 0u && p->q_offset_abs >= p->sliding_window
+                                   ? s_end - p->sliding_window
+                                   : 0u;
+    const uint32_t grp   = qh / kvh;
+    const uint32_t n_zb  = grp / VK_ATTN_PART_MAX_GROUP + (grp % VK_ATTN_PART_MAX_GROUP != 0u);
+    uint32_t       tile, n_tiles, n_chunks;
+    vk_attn_part_geometry(s_end - s_lo, kvh * n_zb, &tile, &n_tiles, &n_chunks);
+    const size_t part_bytes = (size_t) qh * n_chunks * (hd + 2u) * 4u;
+    if (stt->xring == nullptr &&
+        vk_buffer_create(
+                be, VK_XRING_CAP, GEIST_BUFFER_SCRATCH, GEIST_MEMORY_DEVICE, &stt->xring) !=
+                GEIST_OK) {
+        return false;
+    }
+    if (part_bytes > stt->xring->bytes) {
+        return false;
+    }
+    if (stt->xring_used + part_bytes > stt->xring->bytes) {
+        vk_seq_flush(stt);
+    }
+    const struct vk_attn_part_q8_push push1 = {
+            .part      = {qh,
+                          kvh,
+                          hd,
+                          s_lo,
+                          s_end,
+                          tile,
+                          n_tiles,
+                          grp / n_zb + (grp % n_zb != 0u),
+                          p->q_offset,
+                          p->k_offset,
+                          p->v_offset,
+                          (uint32_t) (stt->xring_used / 4u) /* < VK_XRING_CAP / 4 */,
+                          n_chunks},
+            .flags     = p->flags,
+            .kc_offset = p->kc_offset,
+            .vc_offset = p->vc_offset,
+    };
+    const VkDescriptorBufferInfo ring    = {.buffer = stt->xring->buf, .range = VK_WHOLE_SIZE};
+    const VkDescriptorBufferInfo bi1[6]  = {bi[0], bi[1], bi[3], ring, bi[2], bi[4]};
+    const struct vk_access       acc1[6] = {
+            acc[0], acc[1], acc[3], vk_acc(stt->xring_used, part_bytes, true), acc[2], acc[4]};
+    *status = vk_seq_dispatch_acc(
+            be, VK_PIPE_ATTN_PART_Q8, bi1, acc1, &push1, sizeof(push1), n_chunks, kvh, n_zb);
+    if (*status != GEIST_OK) {
+        return true;
+    }
+    const struct vk_attn_comb_push push2   = {qh, hd, n_chunks, push1.part.p_offset, p->out_offset};
+    const VkDescriptorBufferInfo   bi2[2]  = {ring, bi[5]};
+    const struct vk_access         acc2[2] = {vk_acc(stt->xring_used, part_bytes, false), acc[5]};
+    stt->xring_used                        = (stt->xring_used + part_bytes + 63u) & ~(size_t) 63u;
+    const uint32_t hd4                     = hd / 4u;
+    *status = vk_seq_dispatch_acc(be,
+                                  VK_PIPE_ATTN_COMB,
+                                  bi2,
+                                  acc2,
+                                  &push2,
+                                  sizeof(push2),
+                                  qh,
+                                  hd4 / VK_ATTN_COMB_SLICES + (hd4 % VK_ATTN_COMB_SLICES != 0u),
+                                  1);
+    return true;
+}
+
 /* fused->attention_kv_int8 and attention_kv_int4: the V view says which. */
 [[nodiscard]] static enum geist_status vk_attention_kv_q8(struct geist_backend                 *be,
                                                           const struct geist_attention_kv_args *a) {
@@ -4430,6 +4520,10 @@ static_assert(sizeof(struct vk_attention_q8_push) == sizeof(uint32_t[14]),
             vk_acc((uint64_t) push.v_offset * 4u, nib ? kv_n / 2 : kv_n, false),
             vk_acc_tensor(a->v_scale, false),
             vk_acc_tensor(a->out, true)};
+    enum geist_status st;
+    if (n_q == 1 && vk_attention_q8_decode(be, &push, bi, acc, &st)) {
+        return st;
+    }
     /* A batch of rows: 16 to a workgroup, which reads a key and a value once
      * for all of them (#613). q is bound as vec4 there. */
     if (n_q > 1 && (push.q_offset & 3u) == 0u && hd <= VK_ATTN_Q8_RT_MAX_HEAD_DIM) {

@@ -127,6 +127,10 @@ static const struct wcase WCASES[] = {
         {33, 60, 2, 1, 512, 0, true, false},
         {40, 100, 4, 2, 256, 0, false, true},
         {33, 60, 2, 1, 512, 48, true, true},
+        /* decode at 512, one KV head: spans of the context, one position
+         * group */
+        {1, 300, 2, 1, 512, 0, true, false},
+        {1, 300, 2, 1, 512, 100, true, true},
 };
 
 static uint32_t g_rng = 0x9E3779B9u;
