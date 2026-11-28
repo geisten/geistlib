@@ -1737,10 +1737,11 @@ static void vk_attn_part_geometry(uint32_t  active,
     }
     const uint32_t tiles = active == 0u ? 1u : active / t + (active % t != 0u);
     const uint32_t want  = target / wg_per_span + (target % wg_per_span != 0u); /* spans wanted */
-    const uint32_t per   = want >= tiles ? 1u : (tiles + want - 1u) / want;
-    *tile                = t;
-    *n_tiles             = per;
-    *n_spans             = (tiles + per - 1u) / per;
+    /* want >= 1 (the remainder term); said again for the analyzer's divisor */
+    const uint32_t per = want == 0u || want >= tiles ? 1u : (tiles + want - 1u) / want;
+    *tile              = t;
+    *n_tiles           = per;
+    *n_spans           = (tiles + per - 1u) / per;
 }
 
 /* fused->attention_sinks (#243): attention_sinks_{f32,f16}.comp, one
