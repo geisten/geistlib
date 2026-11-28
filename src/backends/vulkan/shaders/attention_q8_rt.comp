@@ -17,7 +17,7 @@
  * as in attention_f16_rt.comp. Values: lane (slice, group) owns a 4-wide
  * slice of the head among the workgroup's 64 (gl_WorkGroupID.z picks the
  * half of a head past 256) and the rows group, group + G, ..
- * head_dim % 4 == 0 (8 with the 4-bit V), <= VK_ATTN_Q8_RT_MAX_HEAD_DIM; rows
+ * head_dim % 4 == 0 (8 with the 4-bit V), <= 2 * VK_ATTN_RT_MAX_HEAD_DIM; rows
  * past n_q repeat the last row and are not written.
  * Dispatch: gx = ceil(n_q / VK_ATTN_RT_ROWS), gy = n_q_heads,
  * gz = ceil(head_dim / 256). */
@@ -50,7 +50,7 @@ layout(push_constant) uniform Push {
 
 const uint BR = VK_ATTN_RT_ROWS;
 const uint BC = 64u; /* = local_size_x: one lane per key */
-const uint HD4 = VK_ATTN_Q8_RT_MAX_HEAD_DIM / 4u;
+const uint HD4 = 2u * VK_ATTN_RT_MAX_HEAD_DIM / 4u; /* two column halves along z */
 const float NEG_INF = -1.0 / 0.0;
 
 shared vec4 q_sh[BR * HD4]; /* the rows' int8 values */

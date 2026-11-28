@@ -68,8 +68,6 @@
  * shared q tile holds. */
 #define VK_ATTN_RT_ROWS 16u
 #define VK_ATTN_RT_MAX_HEAD_DIM 256u
-/* attention_q8_rt: two column halves along z past 256 */
-#define VK_ATTN_Q8_RT_MAX_HEAD_DIM 512u
 /* attention_sinks_f{16,32}: the same, for GPT-OSS-type heads. */
 #define VK_ATTN_SINKS_MAX_HEAD_DIM 512u
 /* attn_part_f16{,_g2}: lanes per workgroup (>= VK_ATTN_PART_MAX_HEAD_DIM /

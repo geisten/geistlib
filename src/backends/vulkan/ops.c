@@ -4526,7 +4526,8 @@ static_assert(sizeof(struct vk_attn_part_q8_push) == sizeof(uint32_t[16]),
     }
     /* A batch of rows: 16 to a workgroup, which reads a key and a value once
      * for all of them (#613). q is bound as vec4 there. */
-    if (n_q > 1 && (push.q_offset & 3u) == 0u && hd <= VK_ATTN_Q8_RT_MAX_HEAD_DIM) {
+    static_assert(2u * VK_ATTN_RT_MAX_HEAD_DIM == 512u, "vk_kv_q8_geometry_ok's widest head");
+    if (n_q > 1 && (push.q_offset & 3u) == 0u) {
         return vk_seq_dispatch_acc(be,
                                    VK_PIPE_ATTENTION_Q8_RT,
                                    bi,
