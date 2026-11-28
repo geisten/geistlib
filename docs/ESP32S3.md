@@ -204,7 +204,10 @@ from `malloc`. `bitnet_check` therefore lets `malloc` use the PSRAM
 - No trained model has run on the chip, only the synthetic one.
 - Reading the weights still sets the token rate: the I2_S row dots take
   3.7 ms per token from PSRAM at 120 MHz with autoload, 2.3 from internal
-  RAM. Manual preload of the next layer's weights is untried.
+  RAM. A manual preload of the next weight (`Cache_Start_DCache_Preload`
+  of 16 kB after each I2_S linear, 2026-11-28) made the row dots 85 %
+  slower (it suspends the autoload) and then stopped the chip with "Dcache
+  preload parameter configuration error"; it is not in the tree.
 - 120 MHz octal PSRAM is experimental in ESP-IDF 5.5 and can fail after a
   temperature drift of about 20 degrees C; it ran on one board at room
   temperature, not under heat or for long.
