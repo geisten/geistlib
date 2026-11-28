@@ -4524,6 +4524,24 @@ static_assert(sizeof(struct vk_attn_part_q8_push) == sizeof(uint32_t[16]),
     if (n_q == 1 && vk_attention_q8_decode(be, &push, bi, acc, &st)) {
         return st;
     }
+    /* A batch of rows on tensor cores, as the F16 cache's (#613): the
+     * multi-subgroup kernel is written for 32-lane subgroups. */
+    const struct vk_state *stt     = be->state;
+    const enum vk_pipe     mw_pipe = hd == 256   ? VK_PIPE_ATTENTION_Q8_MW_CM
+                                     : hd == 512 ? VK_PIPE_ATTENTION_Q8_HD512_MW_CM
+                                                 : VK_PIPE_COUNT;
+    if (n_q > 1 && (push.q_offset & 3u) == 0u && mw_pipe != VK_PIPE_COUNT &&
+        stt->subgroup_size == 32u && stt->pipes[mw_pipe] != VK_NULL_HANDLE) {
+        return vk_seq_dispatch_acc(be,
+                                   mw_pipe,
+                                   bi,
+                                   acc,
+                                   &push,
+                                   sizeof(push),
+                                   (push.n_q + 15u) / 16u,
+                                   push.n_q_heads,
+                                   1);
+    }
     /* A batch of rows: 16 to a workgroup, which reads a key and a value once
      * for all of them (#613). q is bound as vec4 there. */
     static_assert(2u * VK_ATTN_RT_MAX_HEAD_DIM == 512u, "vk_kv_q8_geometry_ok's widest head");

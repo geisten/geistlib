@@ -32,6 +32,8 @@
 #include "shaders/attention_f16_mw_cm_spv.h"
 #include "shaders/attention_f16_spv.h"
 #include "shaders/attention_q8_spv.h"
+#include "shaders/attention_q8_hd512_mw_cm_spv.h"
+#include "shaders/attention_q8_mw_cm_spv.h"
 #include "shaders/attention_q8_rt_spv.h"
 #include "shaders/attention_f32_hd576_cm_spv.h"
 #include "shaders/attention_f32_spv.h"

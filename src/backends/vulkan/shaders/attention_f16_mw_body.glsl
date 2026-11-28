@@ -49,13 +49,46 @@
  * with MLA's one latent KV head and 16 or more q heads a tile is one token's
  * heads: every K / V chunk a workgroup reads serves 16 heads and all rows
  * share one causal range. Dispatch: gx = ceil(n_q * group / 16), gy =
- * n_kv_heads. HD 576 gives each subgroup 144 output columns (OT = 9). */
+ * n_kv_heads. HD 576 gives each subgroup 144 output columns (OT = 9).
+ *
+ * KV_Q8 (#613): the INT8 cache, or with bit 0 of flags the INT4 one, with
+ * attention_q8.comp's bindings and push block. The query rows are quantized
+ * to int8 as there and staged as f16, which holds them exactly; K and V have
+ * no f16 image in global memory, so every 16 x 16 tile goes through the
+ * subgroup's staging, K as its int8 values, V dequantized (value times the
+ * row's scale, rounded to f16 as an F16 cache rounds it). A score is the f32
+ * accumulator's sum of products of integers below 128, times the two
+ * scales. */
 
 const uint NSG = 4u;
 #define OT_MAX (HD / 64) /* == OT, for the named accumulators (9 at 576) */
 layout(local_size_x = 128) in; /* NSG * 32 */
 
 layout(set = 0, binding = 0) readonly buffer Q { vec4 q4[]; };
+#ifdef KV_Q8
+layout(set = 0, binding = 1) readonly buffer K { uint k4[]; };
+layout(set = 0, binding = 2) readonly buffer KC { float kc[]; };
+layout(set = 0, binding = 3) readonly buffer V { uint v4[]; };
+layout(set = 0, binding = 4) readonly buffer VC { float vc[]; };
+layout(set = 0, binding = 5) writeonly buffer Out { float out_v[]; };
+
+layout(push_constant) uniform Push {
+    uint n_q;
+    uint n_kv;
+    uint n_q_heads;
+    uint n_kv_heads;
+    uint head_dim;       /* == HD */
+    uint q_offset_abs;
+    uint sliding_window; /* 0: full causal */
+    uint flags;          /* bit 0: V in 4 bits */
+    uint q_offset;       /* floats, % 4 == 0 */
+    uint k_offset;       /* words */
+    uint kc_offset;
+    uint v_offset;       /* words */
+    uint vc_offset;
+    uint out_offset;
+} pc;
+#else
 layout(set = 0, binding = 1) readonly buffer K { f16vec4 k4[]; };
 layout(set = 0, binding = 2) readonly buffer V { f16vec4 v4[]; };
 layout(set = 0, binding = 3) writeonly buffer Out { float out_v[]; };
@@ -73,6 +106,7 @@ layout(push_constant) uniform Push {
     uint v_offset;
     uint out_offset;
 } pc;
+#endif
 
 const uint  BR        = 16u;
 const uint  BC        = 16u * NSG;
@@ -109,6 +143,21 @@ uvec4 pack_f16x8(f16vec4 a, f16vec4 b) {
                  packHalf2x16(vec2(b.zw)));
 }
 
+#ifdef KV_Q8
+shared float qs_sh[BR]; /* the query rows' scales */
+
+vec4 bytes4(uint w) {
+    return vec4((ivec4(int(w)) << ivec4(24, 16, 8, 0)) >> 24);
+}
+#endif
+
+#ifdef KV_Q8
+float q8_score(float dot_i, float q_scale, float k_scale) {
+    precise float sq = dot_i * q_scale;
+    return sq * k_scale;
+}
+#endif
+
 void sg_sync() {
     subgroupMemoryBarrierShared();
     subgroupBarrier();
@@ -140,9 +189,34 @@ void main() {
 #endif
     uint hd4      = pc.head_dim >> 2u; /* vec4s per row */
     uint kv_row4  = pc.n_kv_heads * hd4;
+#ifdef KV_Q8
+    /* words: 4 dims of K or of an INT8 V, 8 dims of a packed V */
+    bool nib      = (pc.flags & 1u) != 0u;
+    uint kbase    = pc.k_offset + kv_head * hd4;
+    uint v_row    = nib ? kv_row4 >> 1u : kv_row4;
+    uint vbase    = pc.v_offset + (nib ? kv_head * (hd4 >> 1u) + sg * (OCOLS / 8u)
+                                       : kv_head * hd4 + sg * (OCOLS / 4u));
+    uint kc_head  = pc.kc_offset + kv_head;
+    uint vc_head  = pc.vc_offset + kv_head;
+#else
     uint kbase    = (pc.k_offset >> 2u) + kv_head * hd4;
     uint vbase    = (pc.v_offset >> 2u) + kv_head * hd4 + sg * (OCOLS / 4u);
+#endif
 
+#ifdef KV_Q8
+    /* a row's scale on its lane (precise: see attention_q8.comp) */
+    if (tid < BR) {
+        uint qpos = min(q_block + tid, pc.n_q - 1u);
+        uint qb   = (pc.q_offset >> 2u) + (qpos * pc.n_q_heads + q_head) * hd4;
+        vec4 m4   = vec4(0.0);
+        for (uint j = 0u; j < hd4; j++) {
+            m4 = max(m4, abs(q4[qb + j]));
+        }
+        precise float sc = max(max(m4.x, m4.y), max(m4.z, m4.w)) / 127.0;
+        qs_sh[tid]       = sc == 0.0 ? 1.0 : sc;
+    }
+    barrier();
+#endif
     /* 16-row Q tile, f16 (rows past n_q repeat the last row; never stored) */
     for (uint idx = tid; idx < BR * HD_U4; idx += NSG * 32u) {
         uint r    = idx / HD_U4;
@@ -155,7 +229,14 @@ void main() {
         uint qpos = min(q_block + r, pc.n_q - 1u);
         uint base = (pc.q_offset >> 2u) + (qpos * pc.n_q_heads + q_head) * hd4 + j * 2u;
 #endif
+#ifdef KV_Q8
+        precise float q_inv = 1.0 / qs_sh[r];
+        precise vec4  qa    = q4[base] * q_inv;
+        precise vec4  qb    = q4[base + 1u] * q_inv;
+        Qsh[r * QSTR + j]   = pack_f32x8(roundEven(qa), roundEven(qb));
+#else
         Qsh[r * QSTR + j] = pack_f32x8(q4[base], q4[base + 1u]);
+#endif
     }
     if (tid == 0u) {
         resc_sh = 0u;
@@ -188,6 +269,9 @@ void main() {
                          : 0u;
     float m    = -1.0 / 0.0;
     float l    = 0.0; /* this lane's share of the row sum */
+#ifdef KV_Q8
+    float row_scale = qs_sh[row];
+#endif
 
 #define GEIST_ATTN_MW_DECLO(N)                                                        \
     coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> O##N =          \
@@ -221,6 +305,7 @@ void main() {
                     coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
             coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matQ;
             coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matK;
+#ifndef KV_Q8
             if (kc0 + 16u <= pc.n_kv) {
                 uint kofs = kbase + kc0 * kv_row4;
                 for (uint j = 0u; j < HD_U4; j += 2u) {
@@ -228,12 +313,19 @@ void main() {
                     coopMatLoad(matK, k4, kofs + j * 2u, kv_row4, gl_CooperativeMatrixLayoutColumnMajor);
                     accS = coopMatMulAdd(matQ, matK, accS);
                 }
-            } else {
+            } else
+#endif
+            {
                 /* tail chunk: stage 16 keys x 16 dims, rows clamped */
                 uint kpos = min(kc0 + (lane >> 1u), pc.n_kv - 1u);
                 uint src  = kbase + kpos * kv_row4 + (lane & 1u) * 2u;
                 for (uint j = 0u; j < HD_U4; j += 2u) {
+#ifdef KV_Q8
+                    Ksc[sg * 32u + lane] =
+                            pack_f32x8(bytes4(k4[src + j * 2u]), bytes4(k4[src + j * 2u + 1u]));
+#else
                     Ksc[sg * 32u + lane] = pack_f16x8(k4[src + j * 2u], k4[src + j * 2u + 1u]);
+#endif
                     sg_sync();
                     coopMatLoad(matQ, Qsh, j, QSTR, gl_CooperativeMatrixLayoutRowMajor);
                     coopMatLoad(matK, Ksc, sg * 32u, 2u, gl_CooperativeMatrixLayoutColumnMajor);
@@ -246,17 +338,22 @@ void main() {
         barrier();
 
         /* ---- online softmax over the 16 x BC tile ---- */
+#ifdef KV_Q8
+/* the integer dot times the two scales, as attention_q8.comp multiplies them */
+#define SCORE(c, key) q8_score(Ssh[row * SSTR + (c)], row_scale, kc[kc_head + (key) * pc.n_kv_heads])
+#else
+#define SCORE(c, key) Ssh[row * SSTR + (c)]
+#endif
         {
             float mx = -1.0 / 0.0;
             for (uint i = 0u; i < PPT; i++) {
                 uint c  = (i * TPR + part) * 2u;
                 uint k0 = kv0 + c;
-                vec2 s  = vec2(Ssh[row * SSTR + c], Ssh[row * SSTR + c + 1u]);
                 if (k0 >= slo && k0 <= shi) {
-                    mx = max(mx, s.x);
+                    mx = max(mx, SCORE(c, k0));
                 }
                 if (k0 + 1u >= slo && k0 + 1u <= shi) {
-                    mx = max(mx, s.y);
+                    mx = max(mx, SCORE(c + 1u, k0 + 1u));
                 }
             }
             mx          = subgroupClusteredMax(mx, TPR);
@@ -279,10 +376,10 @@ void main() {
                 float w0 = 0.0;
                 float w1 = 0.0;
                 if (k0 >= slo && k0 <= shi) {
-                    w0 = exp(Ssh[row * SSTR + c] - m);
+                    w0 = exp(SCORE(c, k0) - m);
                 }
                 if (k0 + 1u >= slo && k0 + 1u <= shi) {
-                    w1 = exp(Ssh[row * SSTR + c + 1u] - m);
+                    w1 = exp(SCORE(c + 1u, k0 + 1u) - m);
                 }
                 /* l sums the same f16-rounded P that P@V multiplies */
                 uint pk = packHalf2x16(vec2(w0, w1));
@@ -331,6 +428,7 @@ void main() {
             coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matP;
             coopMatLoad(matP, Psh, c * 8u, PSTR, gl_CooperativeMatrixLayoutRowMajor);
             coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matV;
+#ifndef KV_Q8
             if (kcc + 16u <= pc.n_kv) {
                 uint vofs = vbase + kcc * kv_row4;
 #define GEIST_ATTN_MW_PV(N)                                                            \
@@ -352,11 +450,24 @@ void main() {
                 GEIST_ATTN_MW_PV(8)
 #endif
 #undef GEIST_ATTN_MW_PV
-            } else {
+            } else
+#endif
+            {
                 uint kpos = min(kcc + (lane >> 1u), pc.n_kv - 1u);
+#ifdef KV_Q8
+                /* the lane's 8 dims of tile N: two words, or one packed word */
+                float vs  = vc[vc_head + kpos * pc.n_kv_heads];
+                uint  src = vbase + kpos * v_row + (nib ? lane & 1u : (lane & 1u) * 2u);
+#define V_TILE(N)                                                                      \
+    (nib ? pack_f32x8(vec4((ivec4(int(v4[src + (N) * 2u])) << ivec4(28, 24, 20, 16)) >> 28) * vs, \
+                      vec4((ivec4(int(v4[src + (N) * 2u])) << ivec4(12, 8, 4, 0)) >> 28) * vs)    \
+         : pack_f32x8(bytes4(v4[src + (N) * 4u]) * vs, bytes4(v4[src + (N) * 4u + 1u]) * vs))
+#else
                 uint src  = vbase + kpos * kv_row4 + (lane & 1u) * 2u;
+#define V_TILE(N) pack_f16x8(v4[src + (N) * 4u], v4[src + (N) * 4u + 1u])
+#endif
 #define GEIST_ATTN_MW_PVT(N)                                                           \
-    Ksc[sg * 32u + lane] = pack_f16x8(v4[src + (N) * 4u], v4[src + (N) * 4u + 1u]);      \
+    Ksc[sg * 32u + lane] = V_TILE(N);                                                  \
     sg_sync();                                                                         \
     coopMatLoad(matV, Ksc, sg * 32u, 2u, gl_CooperativeMatrixLayoutRowMajor);            \
     O##N = coopMatMulAdd(matP, matV, O##N);                                             \
@@ -377,6 +488,7 @@ void main() {
                 GEIST_ATTN_MW_PVT(8)
 #endif
 #undef GEIST_ATTN_MW_PVT
+#undef V_TILE
             }
         }
     }

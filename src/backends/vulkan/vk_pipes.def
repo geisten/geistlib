@@ -142,6 +142,8 @@ X(VK_PIPE_ATTENTION_F32_HD576_CM, attention_f32_hd576_cm_spv,  "attention_f32_hd
 X(VK_PIPE_ATTENTION_F16_MW_CM,       attention_f16_mw_cm_spv,       "attention_f16_mw_cm",       4, COOPMAT)
 X(VK_PIPE_ATTENTION_F16_HD128_MW_CM, attention_f16_hd128_mw_cm_spv, "attention_f16_hd128_mw_cm", 4, COOPMAT)
 X(VK_PIPE_ATTENTION_F16_HD512_MW_CM, attention_f16_hd512_mw_cm_spv, "attention_f16_hd512_mw_cm", 4, COOPMAT)
+X(VK_PIPE_ATTENTION_Q8_MW_CM,       attention_q8_mw_cm_spv,        "attention_q8_mw_cm",        6, COOPMAT)
+X(VK_PIPE_ATTENTION_Q8_HD512_MW_CM, attention_q8_hd512_mw_cm_spv,  "attention_q8_hd512_mw_cm",  6, COOPMAT)
 /* the same at head_dim 576 with a KV head's q heads folded into the tile
  * rows (absorbed MLA, #504) */
 X(VK_PIPE_ATTENTION_F16_HD576_MW_CM, attention_f16_hd576_mw_cm_spv, "attention_f16_hd576_mw_cm", 4, COOPMAT)

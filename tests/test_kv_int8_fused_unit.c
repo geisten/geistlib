@@ -327,8 +327,14 @@ wiring_case(const char *backend, struct geist_backend *be, const struct wcase *c
         }
         rows_off += row_d > 1e-5 * scale;
     }
-    const bool close =
-            device ? rows_off <= 1 + n_rows / 50 && max_d <= 2e-2 * scale : max_d <= 1e-5 * scale;
+    /* A batch of rows at head_dim 256 or 512 runs on tensor cores where the
+     * device has them, with the weights and the dequantized V rows rounded to
+     * f16 as the F16 cache's kernel rounds them (#613): every head moves,
+     * within 2e-3. */
+    const bool f16_tiles = device && c->seq > 1 && (c->hd == 256 || c->hd == 512);
+    const bool close     = f16_tiles ? max_d <= 2e-3 * scale
+                           : device  ? rows_off <= 1 + n_rows / 50 && max_d <= 2e-2 * scale
+                                     : max_d <= 1e-5 * scale;
     snprintf(msg,
              sizeof msg,
              "%s%s seq=%zu at %zu, heads %zu/%zu, hd=%zu, window %zu%s: status %d/%d, %zu "
