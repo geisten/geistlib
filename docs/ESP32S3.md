@@ -1,0 +1,182 @@
+# ESP32-S3
+
+geistlib on the Xtensa LX7 of the ESP32-S3: the `cpu_xtensa` backend and the
+ESP-IDF component in `ports/esp32s3/`. Experimental. This page separates what
+was run on a board from what was only built.
+
+## What is there
+
+| Piece | Where | State |
+|---|---|---|
+| Backend `cpu_xtensa` | `src/backends/cpu_xtensa/` | `cpu_scalar`'s tables under its own name, except I2_S weights. Host test: `tests/test_backend_cpu_xtensa_unit.c` |
+| Dense F16, decoded once to FP32 | `linear_f16.c` | bound; matches `cpu_scalar` to rounding (order of additions) |
+| I2_S (BitNet b1.58) on int8 activations | `linear_i2s.c`, `pie_i2s.S` | bound; reads the weight as stored, no repack. Bit-identical to the W2A8 oracle of `cpu_x86` (`tests/test_cpu_xtensa_i2s_parity_unit.c`) |
+| PIE kernel for a repacked striped layout | `pie_tern.S`, `tern_dot.c` | built, exact against `sum(w * x)`; serves no dtype yet |
+| ESP-IDF component | `ports/esp32s3/components/geist/` | builds the library with ESP-IDF 5.5; sources and `-D` flags come from `make print-lib-sources` / `print-lib-defines` |
+| `<sys/mman.h>` | `ports/esp32s3/components/geist/shim/` | anonymous `mmap` from PSRAM; no file mapping |
+| Example | `ports/esp32s3/examples/decknet_check/` | backend, striped kernel and deck check, each with a verdict on the serial port |
+| Example | `ports/esp32s3/examples/bitnet_check/` | I2_S kernel, a synthetic BitNet model against host logits, tokens per second |
+
+## Run on a board
+
+ESP32-S3-DevKitC-1 N16R8 (chip revision 0.2, 240 MHz, 8 MB octal PSRAM),
+ESP-IDF 5.5.6, one run of each example on 2026-11-27.
+
+`decknet_check`:
+
+| Check | Result |
+|---|---|
+| `geist_backend_create("auto")` | `cpu_xtensa` |
+| PIE ternary dot against `sum(w * x)`, 200 rows of 512 | exact; 1.40 ns per weight from internal RAM |
+| decknet on `tests/data/decknet_synth` (160 x 120, slots PQR) | largest deviation from `expected.txt` over 11 values: 1.19e-07 |
+| Time per deck check | 1210.7 ms (float kernels of `cpu_scalar`, one core) |
+| Smallest free internal heap | 150680 bytes |
+
+`bitnet_check`, on the synthetic model its CMakeLists.txt generates (BitNet
+b1.58, 2 layers, d 256, ffn 768, 311 tokens, 1.7 M parameters, 573 kB;
+weights are noise, so this says nothing about language):
+
+| Check | Result |
+|---|---|
+| PIE I2_S row dot against a trit-by-trit sum, 200 rows of 768 | exact; 1.12 ns per weight from internal RAM |
+| Top logit of 12 greedy steps against a host run of `cpu_xtensa` | largest deviation 7.15e-07: flash, PSRAM, and PSRAM with an FP32 KV cache |
+| Decode, model read from mapped flash | 23.1 ms per token, 43.2 tokens/s |
+| Decode, model copied to PSRAM | 15.3 ms per token, 65.5 tokens/s |
+| Decode, PSRAM, KV cache in FP32 instead of int8 | 14.7 ms per token, 68.2 tokens/s |
+| Prefill of 5 tokens | 244.0 ms from flash (first touch), 34.5 ms from PSRAM |
+| Load | 156 ms from flash, 154 ms from PSRAM |
+
+Where the 15.3 ms go (24 decode steps, PSRAM, int8 KV): the backend's own
+profile (`cpu_xtensa_profile_report`), and what the arch layer's profile
+has beyond it.
+
+| Part | ms per token |
+|---|---|
+| I2_S row dots (393 kB of weights read from PSRAM) | 6.08 |
+| head, F16 decoded once (318 kB of FP32 read from PSRAM) | 3.78 |
+| I2_S activation quantization | 0.63 |
+| rmsnorm | 0.46 |
+| add, mul, relu_squared, rope_apply | 0.48 |
+| arch layer: int8 KV cache and its attention, plumbing | 3.9 |
+
+The same row dots take 2.3 ms from internal RAM (timed alone at these
+shapes) and 13.7 ms from mapped flash: the ternary arithmetic is no longer
+what limits the rate, the memory the weights are read from is. With the KV
+cache in FP32 the attention primitive takes 1.9 ms and the arch layer's
+remainder falls to 1.4 ms.
+
+How the rate got here, same board, same model, PSRAM, 2026-11-27/28:
+
+| Step | tokens/s |
+|---|---|
+| I2_S bound, everything else `cpu_scalar` | 8.0 |
+| F16 head decoded once to FP32 | 42.2 |
+| rmsnorm in float; data cache 64 kB with 64-byte lines; flash in QIO | 65.5 |
+
+The last row is three changes in one run; only the rmsnorm share is
+separable (the final norm went from 0.26 to 0.04 ms). From flash the same
+run went from 23.2 to 43.6 tokens/s.
+
+## Build
+
+    . $IDF_PATH/export.sh
+    cd ports/esp32s3/examples/decknet_check
+    idf.py set-target esp32s3 && idf.py build flash monitor
+
+A project of its own adds `ports/esp32s3/components` to `EXTRA_COMPONENT_DIRS`,
+requires `geist`, and copies the stack sizes from the example's
+`sdkconfig.defaults` (next section). On a host:
+
+    make BACKENDS="cpu_xtensa cpu_x86 cpu_scalar" test-unit FILTER=cpu_xtensa
+
+## Stack sizes: the thread-local error slot
+
+`src/base/error.c` keeps a thread-local error slot; the firmware's `.tdata`
+is 528 bytes. FreeRTOS on Xtensa places the thread-local block of every task
+on that task's own stack. With the ESP-IDF defaults the `ipc0` task (1280
+bytes) overflows before `app_main`:
+
+    ***ERROR*** A stack overflow in task ipc0 has been detected.
+
+The example therefore raises the stacks of the system tasks (`ipc`, idle,
+both timer tasks, the event task, the pthread default) in
+`sdkconfig.defaults`. A smaller thread-local slot on this target would make
+that unnecessary; it is not done.
+
+## The ternary kernel
+
+64 weights per 16-byte block, two bits each, striped: byte j holds the codes
+of weights j, j+16, j+32 and j+48 (`internal.h`). PIE has no byte shuffle and
+no population count, so the kernel shifts, masks and feeds
+`ee.vmulas.s8.accx`; the caller subtracts `sum(x)`.
+
+Measured on one ESP32-S3-DevKitC-1 N16R8 at 240 MHz, one run, in a separate
+bench firmware (2026-11-27), per weight: 1.4 to 2.1 ns from internal RAM
+against about 30 ns for the portable loop. A full pass over 4.7 M weights:
+24.6 ms from PSRAM, 79.7 ms from flash; the memory, not the arithmetic, sets
+that time.
+
+## I2_S: the weight is read as stored
+
+I2_S packs 128 weights into 32 bytes with byte bb holding weights bb, bb+32,
+bb+64 and bb+96: the striped order the kernel wants, with 32 lanes instead
+of 16. `pie_i2s.S` loads two weight vectors per group and walks the
+activations in order, so a BitNet model runs from the mapped file and its
+ternary weights take no RAM. Activations are quantized per row to int8 by
+the rule of `cpu_x86` and `cpu_neon`; like theirs the result is W2A8 and not
+bit-exact to `cpu_scalar` (W2A32).
+
+A weight the kernel cannot take keeps `cpu_scalar`'s kernel: `raw` not
+16-byte aligned (a GGUF aligns tensors to 32 bytes, so the file itself must
+start on a 16-byte boundary: a mapped partition does, an embedded file need
+not). `bitnet_check` would notice: `cpu_scalar`'s logits differ from the
+expected ones by 0.013.
+
+TQ2_0 is not bound: its 66-byte blocks are not aligned, so it needs a repack
+into RAM (the striped layout above).
+
+## F16: decoded once
+
+The LX7 has no half-precision conversion, so `cpu_scalar`'s F16 kernel
+converts every weight in software on every call. `linear_f16.c` decodes a
+dense F16 weight to FP32 at load and binds a plain FP32 dot product: the
+tied head of the model above went from 107.3 to 5.5 ms per token (3.8 ms
+with the larger data cache). It costs
+four bytes of heap per weight (318 kB here, about 1 MB for a vocabulary of
+1024). A weight flagged exact, or one whose copy cannot be allocated, keeps
+`cpu_scalar`'s kernel. That is still 47 ns per weight, far above the FPU's
+cost: the copy sits in PSRAM, and the read sets the time. An int8 head in
+internal RAM is the next step; it is not done.
+
+## Primitives
+
+`rmsnorm` is the backend's own (`elementwise.c`): `cpu_scalar` sums the
+squares in double, which this chip does in software, about 1 us per element.
+The float sum is not bit-exact to it; on the model above the logits agree
+to six digits. It has no unit test of its own yet. Every other primitive is
+`cpu_scalar`'s.
+
+With `GEIST_PROFILE_FORWARD` set when the backend is created, the backend
+counts the time in its primitives and linear kernels;
+`cpu_xtensa_profile_report()` prints it.
+
+## Memory
+
+The GGUF reader takes a metadata arena as large as the buffer it is given
+from `malloc`. `bitnet_check` therefore lets `malloc` use the PSRAM
+(`CONFIG_SPIRAM_USE_MALLOC`); with internal RAM only, the load fails with
+"malloc meta_key_arena".
+
+## Open
+
+- No trained model has run on the chip, only the synthetic one.
+- Reading the weights sets the token rate: an int8 head in internal RAM,
+  a faster PSRAM clock or cache preloading are untried.
+- The int8 KV path of the arch layer costs more here than an FP32 cache at
+  this context length (40 tokens); at long contexts the comparison is open.
+- A llama-architecture file with I2_S weights does not load on any backend:
+  the loader's RoPE row permutation rejects the tensor's 4-byte tail.
+- Every `cpu_scalar` kernel is float. The chip has a single-precision FPU and
+  no vector float.
+- One core is used (`OPENMP=0`).
+- CI does not build the port.

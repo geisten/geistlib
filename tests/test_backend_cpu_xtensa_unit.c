@@ -1,0 +1,253 @@
+/*
+ * test_backend_cpu_xtensa_unit — the cpu_xtensa backend on a host.
+ *
+ * Verifies:
+ *   - geist_backend_create("cpu_xtensa") succeeds and reports its name
+ *   - an F32 DENSE linear through its resolver gives cpu_scalar's result
+ *   - the striped 2-bit ternary dot product (the portable twin of the PIE
+ *     kernel) equals a plain sum(w * x), over random rows and the extremes
+ *   - an I2_S weight is bound to the W2A8 kernels, its integer row dot
+ *     equals a trit-by-trit decode, and the float result equals the
+ *     quantize / dot / scale formula evaluated by hand
+ *   - an I2_S weight the kernel cannot take keeps cpu_scalar's binding
+ *   - a dense F16 weight gets an FP32 copy and matches cpu_scalar's kernel;
+ *     one flagged exact keeps cpu_scalar's kernel
+ *
+ * The PIE kernels themselves only exist on the chip; ports/esp32s3 checks them
+ * there against the same portable forms.
+ */
+#define GEIST_INTERNAL_BACKEND_LAYER
+
+#include "test_helpers.h"
+
+#include "../src/backends/cpu_xtensa/internal.h"
+
+#include <geist.h>
+#include <geist_backend.h>
+#include <geist_weight.h>
+
+#include "../src/base/heap.h"
+
+#include <stdio.h>
+#include <string.h>
+
+static int check(bool cond, const char *what) {
+    if (!cond) {
+        fprintf(stderr, "FAIL: %s\n", what);
+        return 1;
+    }
+    return 0;
+}
+
+static uint32_t rng_state = 0x1234567u;
+static uint32_t rng(void) {
+    rng_state ^= rng_state << 13;
+    rng_state ^= rng_state >> 17;
+    rng_state ^= rng_state << 5;
+    return rng_state;
+}
+
+enum { N_MAX = 512 };
+
+static int tern_case(size_t n_in, int mode) {
+    alignas(16) static int8_t  w[N_MAX];
+    alignas(16) static int8_t  x[N_MAX + 16];
+    alignas(16) static uint8_t row[N_MAX / 4];
+    int32_t                    ref = 0, x_sum = 0;
+    memset(x, 0, sizeof(x));
+    for (size_t i = 0; i < n_in; i++) {
+        w[i] = mode == 1 ? 1 : mode == 2 ? -1 : (int8_t) ((int) (rng() % 3u) - 1);
+        x[i] = mode == 1 ? 127 : mode == 2 ? -128 : (int8_t) (rng() & 0xffu);
+        ref   += w[i] * x[i];
+        x_sum += x[i];
+    }
+    cpu_xtensa_tern_pack_row(n_in, w, row);
+    return cpu_xtensa_tern_dot(n_in, row, x, x_sum) == ref ? 0 : 1;
+}
+
+/* I2_S: element h*128 + g*32 + bb of a 256-block sits in byte h*32 + bb at
+ * shift 6 - 2g (cpu_x86/kernel_i2s.h). */
+enum { I2S_N_IN = 512, I2S_N_OUT = 5 };
+
+static int i2s_case(struct geist_backend *be) {
+    alignas(64) static uint8_t raw[I2S_N_OUT * I2S_N_IN / 4 + 4];
+    static int8_t              trit[I2S_N_OUT][I2S_N_IN];
+    static float               x[I2S_N_IN], y[I2S_N_OUT];
+    alignas(16) static int8_t  xq[I2S_N_IN + 16];
+    int                        fails = 0;
+
+    memset(raw, 0, sizeof(raw));
+    for (size_t r = 0; r < I2S_N_OUT; r++) {
+        for (size_t i = 0; i < I2S_N_IN; i++) {
+            const int    t  = (int) (rng() % 3u) - 1;
+            const size_t g  = (i % 128) / 32, bb = i % 32;
+            trit[r][i]      = (int8_t) t;
+            raw[r * (I2S_N_IN / 4) + (i / 128) * 32 + bb] |= (uint8_t) ((unsigned) (t + 1) << (6 - 2 * g));
+        }
+    }
+    const float tensor_scale = 0.0371f;
+    memcpy(raw + I2S_N_OUT * I2S_N_IN / 4, &tensor_scale, sizeof tensor_scale);
+    for (size_t i = 0; i < I2S_N_IN; i++) {
+        x[i] = ((float) (rng() % 20001u) - 10000.0f) / 3000.0f;
+    }
+
+    struct geist_weight w = {
+            .raw        = raw,
+            .raw_nbytes = sizeof(raw),
+            .n_in       = I2S_N_IN,
+            .n_out      = I2S_N_OUT,
+            .dtype      = (uint16_t) GEIST_DTYPE_I2_S,
+    };
+    enum geist_status s = be->desc->vtbl->resolve_weight(be, &w);
+    fails += check(s == GEIST_OK && w.linear_m1 != nullptr, "resolve_weight(I2_S) binds");
+    if (w.linear_m1 == nullptr) {
+        return fails;
+    }
+    w.linear_m1(x, &w, be, y);
+
+    int32_t     sum = 0;
+    const float inv = cpu_xtensa_quantize_act_row(I2S_N_IN, x, xq, &sum);
+    memset(xq + I2S_N_IN, 0, 16);
+    int bad_int = 0, bad_f = 0;
+    for (size_t r = 0; r < I2S_N_OUT; r++) {
+        int32_t ref = 0;
+        for (size_t i = 0; i < I2S_N_IN; i++) {
+            ref += trit[r][i] * xq[i];
+        }
+        const int32_t got = cpu_xtensa_i2s_row_dot(I2S_N_IN, raw + r * (I2S_N_IN / 4), xq) - sum;
+        bad_int += got != ref;
+        bad_f   += y[r] != (float) ref * (tensor_scale * inv);
+    }
+    fails += check(bad_int == 0, "I2_S row dot equals the trit-by-trit sum");
+    fails += check(bad_f == 0, "I2_S linear_m1 equals dot * tensor_scale * max|x| / 127");
+
+    /* mN is m1 per token. */
+    static float x2[2 * I2S_N_IN], y2[2 * I2S_N_OUT];
+    memcpy(x2, x, sizeof(x));
+    for (size_t i = 0; i < I2S_N_IN; i++) {
+        x2[I2S_N_IN + i] = -0.5f * x[I2S_N_IN - 1 - i];
+    }
+    w.linear_mN(2, x2, &w, be, y2);
+    fails += check(memcmp(y2, y, sizeof(y)) == 0, "I2_S linear_mN row 0 equals linear_m1");
+
+    /* A weight at an address the vector loads cannot take keeps cpu_scalar's
+     * kernels: same shape, raw one byte further. */
+    alignas(64) static uint8_t off[sizeof(raw) + 1];
+    memcpy(off + 1, raw, sizeof(raw));
+    struct geist_weight w_off = w, w_ok = w;
+    w_off.raw       = off + 1;
+    w_off.linear_m1 = nullptr;
+    w_off.linear_mN = nullptr;
+    s               = be->desc->vtbl->resolve_weight(be, &w_off);
+    fails += check(s == GEIST_OK && w_off.linear_m1 != nullptr && w_off.linear_m1 != w_ok.linear_m1,
+                   "a misaligned I2_S weight keeps the fallback kernel");
+    return fails;
+}
+
+/* A dense F16 weight is decoded once to FP32: same values as cpu_scalar's
+ * per-call decode, the additions in another order. */
+enum { F16_N_IN = 70, F16_N_OUT = 9 };
+
+static int f16_case(struct geist_backend *be) {
+    alignas(64) static uint16_t raw[F16_N_OUT * F16_N_IN];
+    static float                x[F16_N_IN], y[F16_N_OUT], want[F16_N_OUT];
+    int                         fails = 0;
+    /* halves with exponent 13..17 (0.25 .. 8) and a random mantissa and sign */
+    for (size_t i = 0; i < F16_N_OUT * F16_N_IN; i++) {
+        raw[i] = (uint16_t) ((rng() & 0x8000u) | ((13u + rng() % 5u) << 10) | (rng() & 0x3ffu));
+    }
+    for (size_t i = 0; i < F16_N_IN; i++) {
+        x[i] = ((float) (rng() % 20001u) - 10000.0f) / 5000.0f;
+    }
+    struct geist_weight w = {
+            .raw        = raw,
+            .raw_nbytes = sizeof(raw),
+            .n_in       = F16_N_IN,
+            .n_out      = F16_N_OUT,
+            .dtype      = (uint16_t) GEIST_DTYPE_F16,
+    };
+    struct geist_weight exact = w;
+    exact.flags               = GEIST_W_EXACT;
+    enum geist_status s       = be->desc->vtbl->resolve_weight(be, &w);
+    fails += check(s == GEIST_OK && w.linear_m1 != nullptr && w.aux_fp32 != nullptr,
+                   "resolve_weight(F16) attaches the FP32 copy");
+    s = be->desc->vtbl->resolve_weight(be, &exact);
+    fails += check(s == GEIST_OK && exact.linear_m1 != nullptr && exact.aux_fp32 == nullptr &&
+                           exact.linear_m1 != w.linear_m1,
+                   "an exact F16 weight keeps cpu_scalar's kernel");
+    if (w.linear_m1 == nullptr || exact.linear_m1 == nullptr) {
+        return fails + 1;
+    }
+    w.linear_m1(x, &w, be, y);
+    exact.linear_m1(x, &exact, be, want);
+    float worst = 0.0f;
+    for (size_t r = 0; r < F16_N_OUT; r++) {
+        const float d = y[r] > want[r] ? y[r] - want[r] : want[r] - y[r];
+        worst         = d > worst ? d : worst;
+    }
+    fails += check(worst < 1e-3f, "F16 decoded once matches cpu_scalar's kernel to 1e-3");
+    static float x2[2 * F16_N_IN], y2[2 * F16_N_OUT];
+    memcpy(x2, x, sizeof(x));
+    memcpy(x2 + F16_N_IN, x, sizeof(x));
+    w.linear_mN(2, x2, &w, be, y2);
+    fails += check(memcmp(y2, y, sizeof(y)) == 0 && memcmp(y2 + F16_N_OUT, y, sizeof(y)) == 0,
+                   "F16 linear_mN equals linear_m1 per row");
+    void *aux = (void *) (uintptr_t) w.aux_fp32; /* a model frees it with its state */
+    safe_free(&aux);
+    return fails;
+}
+
+int main(void) {
+    int fails = 0;
+
+    struct geist_backend *be = nullptr;
+    enum geist_status     s  = geist_backend_create("cpu_xtensa", nullptr, nullptr, &be);
+    if (s != GEIST_OK || be == nullptr) {
+        fprintf(stderr, "FAIL: create cpu_xtensa: %s\n", geist_last_create_error());
+        return GEIST_TEST_FAIL;
+    }
+    fails += check(strcmp(geist_backend_name(be), "cpu_xtensa") == 0, "name is cpu_xtensa");
+    fails += check(be->desc->prims != nullptr && be->desc->prims->rmsnorm != nullptr,
+                   "primitives table has rmsnorm");
+    fails += check(geist_backend_fused_tbl(be) != nullptr, "fused table resolves");
+
+    /* y = x @ W^T, the case test_backend_cpu_scalar_unit runs. */
+    const float         xdata[] = {1, 2, 3, 4, 5, 6};
+    const float         wdata[] = {1, 0, 0, 0, 1, 0, 0, 0, 1, 1, 1, 1};
+    const float         want[]  = {1, 2, 3, 6, 4, 5, 6, 15};
+    float               got[8]  = {0};
+    struct geist_weight wkr     = {
+                .raw        = wdata,
+                .raw_nbytes = sizeof(wdata),
+                .n_in       = 3,
+                .n_out      = 4,
+                .dtype      = (uint16_t) GEIST_DTYPE_F32,
+    };
+    s = be->desc->vtbl->resolve_weight(be, &wkr);
+    fails += check(s == GEIST_OK && wkr.linear_mN != nullptr, "resolve_weight(F32) binds linear_mN");
+    if (wkr.linear_mN != nullptr) {
+        wkr.linear_mN(2, xdata, &wkr, be, got);
+        fails += check(memcmp(got, want, sizeof(want)) == 0, "F32 linear matches");
+    }
+
+    /* Striped ternary dot product. */
+    int bad = 0, cases = 0;
+    for (size_t n_in = 64; n_in <= N_MAX; n_in += 64) {
+        for (int rep = 0; rep < 50; rep++, cases++) {
+            bad += tern_case(n_in, 0);
+        }
+        bad += tern_case(n_in, 1);
+        bad += tern_case(n_in, 2);
+        cases += 2;
+    }
+    fails += check(bad == 0, "striped ternary dot equals sum(w * x)");
+
+    fails += i2s_case(be);
+    fails += f16_case(be);
+
+    geist_backend_destroy(be);
+    if (fails == 0) {
+        printf("cpu_xtensa: backend ok, %d ternary rows, I2_S W2A8 and F16 ok\n", cases);
+    }
+    return fails == 0 ? GEIST_TEST_PASS : GEIST_TEST_FAIL;
+}

@@ -23,7 +23,7 @@ static pthread_mutex_t                     g_profile_mu      = PTHREAD_MUTEX_INI
 static _Atomic int                         g_profile_enabled = -1;
 static bool                                g_profile_atexit_registered;
 
-static void transformer_profile_print_all(void) {
+static void transformer_profile_print(bool reset) {
     /* atexit: single-threaded by the time this runs, but the count was
      * published by other threads — acquire pairs with the release in
      * transformer_profile_register so the slots are visible too. */
@@ -53,6 +53,20 @@ static void transformer_profile_print_all(void) {
                     100.0 * (double) ns_i / (double) total,
                     (unsigned long long) calls_i);
         }
+        for (size_t i = 0; reset && i < profile->stage_count; i++) {
+            atomic_store_explicit(&profile->ns[i], 0, memory_order_relaxed);
+            atomic_store_explicit(&profile->calls[i], 0, memory_order_relaxed);
+        }
+    }
+}
+
+static void transformer_profile_print_all(void) {
+    transformer_profile_print(false);
+}
+
+void transformer_profile_report(bool reset) {
+    if (atomic_load(&g_profile_enabled) > 0) {
+        transformer_profile_print(reset);
     }
 }
 

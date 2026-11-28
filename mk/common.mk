@@ -441,6 +441,16 @@ ifeq ($(filter cpu_x86,$(BACKENDS)),)
     TEST_SOURCES := $(filter-out $(X86_KERNEL_TESTS),$(TEST_SOURCES))
 endif
 
+# The cpu_xtensa tests link that backend's kernels directly; the parity test
+# also links the W2A8 oracle of cpu_x86.
+XTENSA_KERNEL_TESTS := tests/test_backend_cpu_xtensa_unit.c tests/test_cpu_xtensa_i2s_parity_unit.c
+ifeq ($(filter cpu_xtensa,$(BACKENDS)),)
+    TEST_SOURCES := $(filter-out $(XTENSA_KERNEL_TESTS),$(TEST_SOURCES))
+endif
+ifeq ($(filter cpu_x86,$(BACKENDS)),)
+    TEST_SOURCES := $(filter-out tests/test_cpu_xtensa_i2s_parity_unit.c,$(TEST_SOURCES))
+endif
+
 # The decknet tests link geist_decknet_*, which only a DECKNET=1 library has.
 ifneq ($(DECKNET),1)
     TEST_SOURCES := $(filter-out $(wildcard tests/test_decknet_*.c),$(TEST_SOURCES))
@@ -468,6 +478,16 @@ $(BUILD_DIR)/tests/fuzz_%.o: CFLAGS += -DGEIST_FUZZ_STANDALONE
 # ---- Derived paths -------------------------------------------------------
 
 LIB_OBJS := $(patsubst %.c,$(BUILD_DIR)/%.o,$(LIB_SOURCES)) $(STB_OBJ)
+
+# For build systems that compile the library themselves (ports/esp32s3 under
+# ESP-IDF): the sources and the -D flags of this configuration, one per line.
+# The per-unit defines of arch_family.o and arch_registry.o are included; a
+# unit that does not read them ignores them.
+.PHONY: print-lib-sources print-lib-defines
+print-lib-sources:
+	@printf '%s\n' $(LIB_SOURCES)
+print-lib-defines:
+	@printf '%s\n' $(filter -D%,$(CFLAGS)) $(FAMILY_DEFINES) -DGEIST_TOWERS=$(TOWERS)
 BIN_OBJS := $(patsubst %.c,$(BUILD_DIR)/%.o,$(BIN_SOURCES))
 
 LIB_FILE := $(LIB_DIR)/libgeist.a

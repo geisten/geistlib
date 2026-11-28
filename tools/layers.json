@@ -19,6 +19,8 @@
    "what": "backend: Apple Silicon and ARM64"},
   {"name": "cpu_scalar", "paths": ["src/backends/cpu_scalar/"], "may_use": ["base", "public", "quant", "backend_common"],
    "what": "backend: the portable reference"},
+  {"name": "cpu_xtensa", "paths": ["src/backends/cpu_xtensa/"], "may_use": ["base", "public", "quant", "backend_common", "cpu_scalar"],
+   "what": "backend: Xtensa LX7 of the ESP32-S3; cpu_scalar's tables under its own name, plus a PIE kernel for I2_S weights (docs/ESP32S3.md)"},
   {"name": "cpu_x86", "paths": ["src/backends/cpu_x86/"], "may_use": ["base", "public", "quant", "backend_common", "cpu_scalar"],
    "what": "backend: x86-64-v3 with AVX-512/VNNI dispatch; falls back to cpu_scalar, the portable reference, for the fused table, the resolver and the kernels it has none of its own for (#441)"},
   {"name": "metal", "paths": ["src/backends/metal/"], "may_use": ["base", "public", "quant", "backend_common"],
@@ -41,7 +43,7 @@
  "composition": {
   "src/engine/arch_registry.c": ["transformer", "audio_conformer", "vision_siglip"],
   "src/engine/decknet.c": ["decknet", "metal", "vulkan"],
-  "src/engine/backend_registry.c": ["cpu_neon", "cpu_scalar", "cpu_x86", "metal", "vulkan"]
+  "src/engine/backend_registry.c": ["cpu_neon", "cpu_scalar", "cpu_x86", "cpu_xtensa", "metal", "vulkan"]
  },
  "header_defines": ["GEIST_INTERNAL_ENGINE_LAYER", "GEIST_INTERNAL_ARCH_LAYER", "GEIST_INTERNAL_BACKEND_LAYER"],
  "generated_headers": ["_spv.h", "metal_shaders.h"],
