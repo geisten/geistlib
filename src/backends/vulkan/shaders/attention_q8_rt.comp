@@ -1,0 +1,227 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : enable
+#include "vk_limits.h"
+
+/* attention_q8.comp for a batch of query rows (#613): its bindings, push
+ * block and arithmetic, in attention_f16_rt.comp's layout -- one workgroup
+ * per (BR query rows, q head, 256 output columns), so a key and a value are
+ * read from the cache once per BR rows.
+ *
+ * The scores stay the host kernel's exact integer dots: both rows hold
+ * integers of at most 127 in magnitude, so every partial sum of a float dot
+ * is an integer below 2^24 (127 * 127 * 512 = 8.3e6) and is exact whatever
+ * the order or the contraction. The query rows are quantized as
+ * attention_q8.comp quantizes them.
+ *
+ * A step is BC = 64 key positions, one per lane; the softmax streams per row
+ * as in attention_f16_rt.comp. Values: lane (slice, group) owns a 4-wide
+ * slice of the head among the workgroup's 64 (gl_WorkGroupID.z picks the
+ * half of a head past 256) and the rows group, group + G, ..
+ * head_dim % 4 == 0 (8 with the 4-bit V), <= VK_ATTN_Q8_RT_MAX_HEAD_DIM; rows
+ * past n_q repeat the last row and are not written.
+ * Dispatch: gx = ceil(n_q / VK_ATTN_RT_ROWS), gy = n_q_heads,
+ * gz = ceil(head_dim / 256). */
+
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) readonly buffer Q { vec4 q4[]; };
+layout(set = 0, binding = 1) readonly buffer K { uint k[]; };
+layout(set = 0, binding = 2) readonly buffer KC { float kc[]; };
+layout(set = 0, binding = 3) readonly buffer V { uint v[]; };
+layout(set = 0, binding = 4) readonly buffer VC { float vc[]; };
+layout(set = 0, binding = 5) writeonly buffer Out { float out_v[]; };
+
+layout(push_constant) uniform Push {
+    uint n_q;
+    uint n_kv;
+    uint n_q_heads;
+    uint n_kv_heads;
+    uint head_dim;
+    uint q_offset_abs;
+    uint sliding_window;
+    uint flags; /* bit 0: V in 4 bits */
+    uint q_offset; /* floats, % 4 == 0 */
+    uint k_offset; /* words */
+    uint kc_offset; /* floats */
+    uint v_offset; /* words */
+    uint vc_offset; /* floats */
+    uint out_offset; /* floats */
+} pc;
+
+const uint BR = VK_ATTN_RT_ROWS;
+const uint BC = 64u; /* = local_size_x: one lane per key */
+const uint HD4 = VK_ATTN_Q8_RT_MAX_HEAD_DIM / 4u;
+const float NEG_INF = -1.0 / 0.0;
+
+shared vec4 q_sh[BR * HD4]; /* the rows' int8 values */
+shared float qs_sh[BR];     /* their scales */
+shared float s_sh[BR * BC]; /* a step's scores, then its weights */
+shared float wv_sh[BR * BC]; /* weight * the key's V scale */
+shared float m_sh[BR];      /* running maximum */
+shared float l_sh[BR];      /* running sum of weights */
+shared float r_sh[BR];      /* exp(m_old - m_new) of the step */
+
+vec4 bytes4(uint w) {
+    return vec4((ivec4(int(w)) << ivec4(24, 16, 8, 0)) >> 24);
+}
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint q_block = gl_WorkGroupID.x * BR;
+    uint q_head = gl_WorkGroupID.y;
+    uint hd4 = pc.head_dim >> 2u;
+    if (q_block >= pc.n_q || q_head >= pc.n_q_heads || pc.n_kv == 0u || hd4 == 0u || hd4 > HD4) {
+        return;
+    }
+    bool nib = (pc.flags & 1u) != 0u;
+    uint kv_head = q_head / (pc.n_q_heads / pc.n_kv_heads);
+    uint k_row = pc.n_kv_heads * hd4; /* words a cache position */
+    uint v_row = nib ? pc.n_kv_heads * (hd4 >> 1u) : k_row;
+
+    /* a row's amax and scale on its lane, then the int8 rows into shared */
+    if (lid < BR) {
+        uint qpos = min(q_block + lid, pc.n_q - 1u);
+        uint qb = (pc.q_offset >> 2u) + (qpos * pc.n_q_heads + q_head) * hd4;
+        vec4 m4 = vec4(0.0);
+        for (uint j = 0u; j < hd4; j++) {
+            m4 = max(m4, abs(q4[qb + j]));
+        }
+        /* precise: see attention_q8.comp */
+        precise float sc = max(max(m4.x, m4.y), max(m4.z, m4.w)) / 127.0;
+        qs_sh[lid] = sc == 0.0 ? 1.0 : sc;
+        m_sh[lid] = NEG_INF;
+        l_sh[lid] = 0.0;
+    }
+    barrier();
+    for (uint idx = lid; idx < BR * hd4; idx += BC) {
+        uint r = idx / hd4;
+        uint j = idx - r * hd4;
+        uint qpos = min(q_block + r, pc.n_q - 1u);
+        precise float q_inv = 1.0 / qs_sh[r];
+        precise vec4 qs = q4[(pc.q_offset >> 2u) + (qpos * pc.n_q_heads + q_head) * hd4 + j] * q_inv;
+        q_sh[r * HD4 + j] = roundEven(qs);
+    }
+
+    /* keys of the tile: from the first row's window to the last row's own
+     * position; each row masks what lies outside its own range */
+    uint qabs0 = pc.q_offset_abs + q_block;
+    uint rows = min(BR, pc.n_q - q_block);
+    uint s_end = min(qabs0 + rows, pc.n_kv); /* one past the last key */
+    uint s_begin = pc.sliding_window > 0u && qabs0 + 1u > pc.sliding_window
+                           ? qabs0 + 1u - pc.sliding_window
+                           : 0u;
+
+    /* values: lane (slice, grp) */
+    uint hs = min(hd4, BC); /* slices of a workgroup */
+    uint G = min(BR, BC / hs);
+    uint slice = gl_WorkGroupID.z * BC + lid % hs;
+    uint grp = lid / hs;
+    bool owner = grp < G && slice < hd4;
+    vec4 acc[BR];
+    [[unroll]] for (uint i = 0u; i < BR; i++) {
+        acc[i] = vec4(0.0);
+    }
+    barrier();
+
+    for (uint base = s_begin; base < s_end; base += BC) {
+        uint s = base + lid;
+        bool live = s < s_end;
+        float sc[BR];
+        [[unroll]] for (uint r = 0u; r < BR; r++) {
+            sc[r] = 0.0;
+        }
+        float k_scale = 0.0;
+        float v_scale = 0.0;
+        if (live) {
+            uint kb = pc.k_offset + s * k_row + kv_head * hd4;
+            for (uint i = 0u; i < hd4; i++) {
+                vec4 kv = bytes4(k[kb + i]);
+                [[unroll]] for (uint r = 0u; r < BR; r++) {
+                    sc[r] += dot(kv, q_sh[r * HD4 + i]);
+                }
+            }
+            k_scale = kc[pc.kc_offset + s * pc.n_kv_heads + kv_head];
+            v_scale = vc[pc.vc_offset + s * pc.n_kv_heads + kv_head];
+        }
+        uint ok = 0u; /* bit r: key s is in row r's range */
+        [[unroll]] for (uint r = 0u; r < BR; r++) {
+            uint qabs = qabs0 + r;
+            uint lo = pc.sliding_window > 0u && qabs + 1u > pc.sliding_window
+                              ? qabs + 1u - pc.sliding_window
+                              : 0u;
+            bool in_range = live && s >= lo && s <= qabs;
+            ok |= in_range ? (1u << r) : 0u;
+            precise float sq = sc[r] * qs_sh[r];
+            sc[r] = sq * k_scale;
+            s_sh[r * BC + lid] = in_range ? sc[r] : NEG_INF;
+        }
+        barrier();
+
+        if (lid < BR) {
+            float m_old = m_sh[lid];
+            float m = m_old;
+            for (uint c = 0u; c < BC; c++) {
+                m = max(m, s_sh[lid * BC + c]);
+            }
+            r_sh[lid] = m_old == NEG_INF ? 0.0 : exp(m_old - m);
+            m_sh[lid] = m;
+        }
+        barrier();
+
+        [[unroll]] for (uint r = 0u; r < BR; r++) {
+            float w = (ok & (1u << r)) != 0u ? exp(sc[r] - m_sh[r]) : 0.0;
+            s_sh[r * BC + lid] = w;
+            wv_sh[r * BC + lid] = w * v_scale;
+        }
+        barrier();
+
+        if (lid < BR) {
+            float l = 0.0;
+            for (uint c = 0u; c < BC; c++) {
+                l += s_sh[lid * BC + c];
+            }
+            l_sh[lid] = l_sh[lid] * r_sh[lid] + l;
+        }
+        if (owner) {
+            [[unroll]] for (uint i = 0u; i < BR; i++) {
+                uint r = grp + i * G;
+                if (r < BR) {
+                    acc[i] *= r_sh[r];
+                }
+            }
+            uint n = min(BC, s_end - base);
+            /* one word of an INT8 row, or half a word of a packed one */
+            uint vb = pc.v_offset + base * v_row +
+                      (nib ? kv_head * (hd4 >> 1u) + (slice >> 1u) : kv_head * hd4 + slice);
+            uint sh = 16u * (slice & 1u);
+            for (uint c = 0u; c < n; c++) {
+                uint w = v[vb + c * v_row];
+                vec4 vv = nib ? vec4((ivec4(int(w >> sh)) << ivec4(28, 24, 20, 16)) >> 28)
+                              : bytes4(w);
+                [[unroll]] for (uint i = 0u; i < BR; i++) {
+                    uint r = grp + i * G;
+                    if (r < BR) {
+                        acc[i] += wv_sh[r * BC + c] * vv;
+                    }
+                }
+            }
+        }
+        barrier();
+    }
+
+    if (owner) {
+        [[unroll]] for (uint i = 0u; i < BR; i++) {
+            uint r = grp + i * G;
+            if (r < rows) {
+                float l = l_sh[r];
+                vec4 o = acc[i] * (l > 0.0 ? 1.0 / l : 0.0);
+                uint ob = pc.out_offset + ((q_block + r) * pc.n_q_heads + q_head) * pc.head_dim +
+                          4u * slice;
+                out_v[ob] = o.x;
+                out_v[ob + 1u] = o.y;
+                out_v[ob + 2u] = o.z;
+                out_v[ob + 3u] = o.w;
+            }
+        }
+    }
+}

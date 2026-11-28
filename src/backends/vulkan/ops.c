@@ -4430,6 +4430,19 @@ static_assert(sizeof(struct vk_attention_q8_push) == sizeof(uint32_t[14]),
             vk_acc((uint64_t) push.v_offset * 4u, nib ? kv_n / 2 : kv_n, false),
             vk_acc_tensor(a->v_scale, false),
             vk_acc_tensor(a->out, true)};
+    /* A batch of rows: 16 to a workgroup, which reads a key and a value once
+     * for all of them (#613). q is bound as vec4 there. */
+    if (n_q > 1 && (push.q_offset & 3u) == 0u && hd <= VK_ATTN_Q8_RT_MAX_HEAD_DIM) {
+        return vk_seq_dispatch_acc(be,
+                                   VK_PIPE_ATTENTION_Q8_RT,
+                                   bi,
+                                   acc,
+                                   &push,
+                                   sizeof(push),
+                                   (push.n_q + VK_ATTN_RT_ROWS - 1u) / VK_ATTN_RT_ROWS,
+                                   push.n_q_heads,
+                                   (push.head_dim + 255u) / 256u);
+    }
     return vk_seq_dispatch_acc(
             be, VK_PIPE_ATTENTION_Q8, bi, acc, &push, sizeof(push), push.n_q, push.n_q_heads, 1);
 }
