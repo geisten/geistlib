@@ -1,0 +1,9 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : enable
+
+/* Flash-decoding partial pass over the INT8 / INT4 KV cache (#613), up to 4
+ * q-heads per kv-head per workgroup. Body and notes:
+ * attn_part_f16_body.glsl. */
+#define GROUP 4u
+#define KV_Q8 1
+#include "attn_part_f16_body.glsl"
