@@ -5,10 +5,12 @@
  * (2 layers, d 256, I2_S weights, F16 embedding, noise for weights): right
  * for arithmetic and timing, meaningless as language.
  *
- *   1. the PIE kernel for an I2_S row equals a trit-by-trit sum;
+ *   1. the PIE kernel for an I2_S row equals a trit-by-trit sum, the int8
+ *      one of the head a plain sum;
  *   2. twelve greedy steps give the logits a host run of cpu_xtensa gives
- *      (W2A8). cpu_scalar's kernel (W2A32) is 0.013 away at the last step,
- *      so this check also fails if the weights silently fell back to it;
+ *      (W2A8, int8 head). cpu_scalar's kernel (W2A32) is 0.013 away at the
+ *      last step, the FP32 head 0.006, so this check also fails if either
+ *      silently fell back;
  *   3. tokens per second, with the model read from mapped flash and from
  *      a copy in PSRAM, and where that time goes: the library's forward
  *      profile (attention / ffn / head) and the backend's own (primitives
@@ -78,6 +80,26 @@ static void check_kernel(void) {
         wrong += cpu_xtensa_i2s_row_dot(K_N, row, xq) - sum != ref;
     }
     verdict(wrong == 0, "PIE I2_S row dot equals the trit-by-trit sum on 200 rows of 768");
+
+    /* the int8 head's kernel against a plain sum; trit doubles as w */
+    wrong = 0;
+    for (int rep = 0; rep < 200; rep++) {
+        int32_t ref = 0;
+        for (int i = 0; i < K_N; i++) {
+            r ^= r << 13, r ^= r >> 17, r ^= r << 5;
+            trit[i] = rep == 0 ? -128 : (int8_t) r;
+            xq[i]   = rep == 0 ? -128 : (int8_t) (r >> 8);
+            ref += trit[i] * xq[i];
+        }
+        int8_t *w = (int8_t *) row; /* K_N / 4 bytes: check in four pieces */
+        int32_t got = 0;
+        for (int p = 0; p < 4; p++) {
+            memcpy(w, trit + p * (K_N / 4), K_N / 4);
+            got += cpu_xtensa_q8_row_dot(K_N / 4, w, xq + p * (K_N / 4));
+        }
+        wrong += got != ref;
+    }
+    verdict(wrong == 0, "PIE int8 row dot equals sum(w * x) on 200 rows of 768");
 
     volatile int32_t sink = 0;
     int              reps = 0;
@@ -168,16 +190,18 @@ static void check_parts(void) {
 
 /* Prompt ids and the top logit of each greedy step, from
  *   GEIST_DUMP_BACKEND=cpu_xtensa dump_geist_greedy synth-bitnet.gguf ids.bin 12
- * on x86-64 (2026-11-27). The file's embedding rows repeat every four
- * tokens, so the top two logits tie; the value is what is compared. */
+ * on an M1 Max (2026-11-28; with GEIST_Q8_LMHEAD=0 it reproduces the
+ * x86-64 run of 2026-11-27 to 1e-6). The head is the int8 copy (W8A8). The
+ * file's embedding rows repeat every four tokens, so the top two logits tie;
+ * the value is what is compared. */
 static const geist_token_t PROMPT[] = {1, 270, 265, 300, 280};
-static const float         WANT[12] = {0.373342f, 1.312362f, 1.700848f, 1.778084f,
-                                       1.724752f, 1.580144f, 1.443377f, 1.337260f,
-                                       1.208606f, 1.139551f, 1.076473f, 0.990792f};
+static const float         WANT[12] = {0.372620f, 1.313450f, 1.699013f, 1.783927f,
+                                       1.730859f, 1.581042f, 1.447469f, 1.341752f,
+                                       1.211130f, 1.135974f, 1.072354f, 0.993175f};
 /* The same run with the KV cache in FP32 (GEIST_KV_INT8=0 GEIST_KV_F16=0). */
-static const float WANT_FP32[12] = {0.391880f, 1.301559f, 1.725693f, 1.798347f,
-                                    1.702779f, 1.580253f, 1.459714f, 1.337955f,
-                                    1.218516f, 1.133458f, 1.050414f, 1.000949f};
+static const float WANT_FP32[12] = {0.393287f, 1.299547f, 1.730493f, 1.801213f,
+                                    1.703057f, 1.575957f, 1.461469f, 1.339252f,
+                                    1.224120f, 1.136172f, 1.048042f, 1.002372f};
 enum { N_PROMPT = 5, N_CHECK = 12, N_TIMED = 24, MAX_SEQ = 64 };
 
 static float top_logit(struct geist_session *s) {

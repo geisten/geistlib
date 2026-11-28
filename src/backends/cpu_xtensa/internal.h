@@ -84,6 +84,7 @@ enum cpu_xtensa_prof {
     CPU_XTENSA_PROF_I2S_QUANT,
     CPU_XTENSA_PROF_I2S_DOT,
     CPU_XTENSA_PROF_F16,
+    CPU_XTENSA_PROF_Q8,
     CPU_XTENSA_PROF_COUNT,
 };
 
@@ -118,7 +119,14 @@ struct geist_tensor;
  * or the weight must not be repacked; cpu_scalar's binding stays. */
 [[nodiscard]] bool cpu_xtensa_linear_f16_bind(struct geist_weight *w);
 
+/* sum(w[i] * x[i]) of the int8 head (linear_f16.c). w and x 16-byte
+ * aligned, n_in a multiple of 32, 16 readable bytes after x[n_in - 1]. */
+[[nodiscard]] int32_t cpu_xtensa_q8_row_dot(size_t n_in, const int8_t *w, const int8_t *x);
+
 #if defined(__XTENSA__)
+/* pie_q8.S: the same sum over `pairs` 32-byte pairs of vectors. */
+int32_t cpu_xtensa_pie_q8_dot32(const int8_t *w, const int8_t *x, int pairs);
+
 /* pie_i2s.S: the same sum over `groups` 32-byte groups. */
 int32_t
 cpu_xtensa_pie_i2s_dot128(const uint8_t *row, const int8_t *xq, int groups, const uint32_t *mask03);

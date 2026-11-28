@@ -39,25 +39,26 @@ weights are noise, so this says nothing about language):
 | Check | Result |
 |---|---|
 | PIE I2_S row dot against a trit-by-trit sum, 200 rows of 768 | exact; 1.12 ns per weight from internal RAM |
-| Top logit of 12 greedy steps against a host run of `cpu_xtensa` | largest deviation 7.15e-07: flash, PSRAM, and PSRAM with an FP32 KV cache |
-| Decode, model read from mapped flash | 23.1 ms per token, 43.2 tokens/s |
-| Decode, model copied to PSRAM | 15.3 ms per token, 65.5 tokens/s |
-| Decode, PSRAM, KV cache in FP32 instead of int8 | 14.7 ms per token, 68.2 tokens/s |
-| Prefill of 5 tokens | 244.0 ms from flash (first touch), 34.5 ms from PSRAM |
-| Load | 156 ms from flash, 154 ms from PSRAM |
+| PIE int8 row dot of the head against a plain sum, 200 rows of 768 | exact |
+| Top logit of 12 greedy steps against a host run of `cpu_xtensa` | largest deviation 5.96e-07: flash, PSRAM, and PSRAM with an FP32 KV cache |
+| Decode, model read from mapped flash | 19.5 ms per token, 51.2 tokens/s |
+| Decode, model copied to PSRAM | 11.6 ms per token, 85.9 tokens/s |
+| Decode, PSRAM, KV cache in FP32 instead of int8 | 11.0 ms per token, 90.8 tokens/s |
+| Prefill of 5 tokens | 240.2 ms from flash (first touch), 30.7 ms from PSRAM |
+| Load | 220 ms from flash, 221 ms from PSRAM (the head is quantized at load) |
 
-Where the 15.3 ms go (24 decode steps, PSRAM, int8 KV): the backend's own
+Where the 11.6 ms go (24 decode steps, PSRAM, int8 KV): the backend's own
 profile (`cpu_xtensa_profile_report`), and what the arch layer's profile
 has beyond it.
 
 | Part | ms per token |
 |---|---|
-| I2_S row dots (393 kB of weights read from PSRAM) | 6.08 |
-| head, F16 decoded once (318 kB of FP32 read from PSRAM) | 3.78 |
-| I2_S activation quantization | 0.63 |
-| rmsnorm | 0.46 |
-| add, mul, relu_squared, rope_apply | 0.48 |
-| arch layer: int8 KV cache and its attention, plumbing | 3.9 |
+| I2_S row dots (393 kB of weights read from PSRAM) | 6.11 |
+| head, int8 in internal RAM (80 kB), W8A8 | 0.13 |
+| I2_S activation quantization | 0.64 |
+| rmsnorm | 0.45 |
+| add, mul, relu_squared, rope_apply | 0.50 |
+| arch layer: int8 KV cache and its attention, plumbing | 3.8 |
 
 The same row dots take 2.3 ms from internal RAM (timed alone at these
 shapes) and 13.7 ms from mapped flash: the ternary arithmetic is no longer
@@ -72,6 +73,7 @@ How the rate got here, same board, same model, PSRAM, 2026-11-27/28:
 | I2_S bound, everything else `cpu_scalar` | 8.0 |
 | F16 head decoded once to FP32 | 42.2 |
 | rmsnorm in float; data cache 64 kB with 64-byte lines; flash in QIO | 65.5 |
+| head as int8 in internal RAM (W8A8) | 85.9 |
 
 The last row is three changes in one run; only the rmsnorm share is
 separable (the final norm went from 0.26 to 0.04 ms). From flash the same
@@ -145,8 +147,17 @@ with the larger data cache). It costs
 four bytes of heap per weight (318 kB here, about 1 MB for a vocabulary of
 1024). A weight flagged exact, or one whose copy cannot be allocated, keeps
 `cpu_scalar`'s kernel. That is still 47 ns per weight, far above the FPU's
-cost: the copy sits in PSRAM, and the read sets the time. An int8 head in
-internal RAM is the next step; it is not done.
+cost: the copy sits in PSRAM, and the read sets the time.
+
+So an F16 weight whose n_in is a multiple of 32 is now quantized at load
+instead: per-row symmetric int8 (scale max|w| / 127, cpu_x86's Q8 head),
+taken from internal RAM when it fits and from PSRAM otherwise, multiplied
+by the PIE (`pie_q8.S`) against the activations in the W2A8 rule. The head
+went from 3.78 to 0.13 ms per token (1.6 ns per weight). The logits move:
+on the model above the top logit by at most 0.006 over 12 steps, the same
+tokens. `GEIST_Q8_LMHEAD=0` keeps the FP32 path. A vocabulary of 1024 at
+d 256 is 257 kB of int8, about all the internal heap has (139 kB stayed free
+with this model); whether it fits beside a trained model is untested.
 
 ## Primitives
 
@@ -170,8 +181,8 @@ from `malloc`. `bitnet_check` therefore lets `malloc` use the PSRAM
 ## Open
 
 - No trained model has run on the chip, only the synthetic one.
-- Reading the weights sets the token rate: an int8 head in internal RAM,
-  a faster PSRAM clock or cache preloading are untried.
+- Reading the weights sets the token rate: a faster PSRAM clock or cache
+  preloading are untried.
 - The int8 KV path of the arch layer costs more here than an FP32 cache at
   this context length (40 tokens); at long contexts the comparison is open.
 - A llama-architecture file with I2_S weights does not load on any backend:

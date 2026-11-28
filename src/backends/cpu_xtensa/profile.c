@@ -34,6 +34,7 @@ static const char *const g_names[CPU_XTENSA_PROF_COUNT] = {
         "i2s: quantize row",
         "i2s: row dots",
         "f16 as fp32",
+        "f16 as int8 (W8A8)",
 };
 
 void cpu_xtensa_profile_init(void) {

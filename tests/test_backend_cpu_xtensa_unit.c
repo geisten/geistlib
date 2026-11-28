@@ -11,7 +11,8 @@
  *     quantize / dot / scale formula evaluated by hand
  *   - an I2_S weight the kernel cannot take keeps cpu_scalar's binding
  *   - a dense F16 weight gets an FP32 copy and matches cpu_scalar's kernel;
- *     one flagged exact keeps cpu_scalar's kernel
+ *     with n_in a multiple of 32 it is an int8 copy (W8A8) and matches it
+ *     to the two roundings; one flagged exact keeps cpu_scalar's kernel
  *
  * The PIE kernels themselves only exist on the chip; ports/esp32s3 checks them
  * there against the same portable forms.
@@ -144,13 +145,15 @@ static int i2s_case(struct geist_backend *be) {
     return fails;
 }
 
-/* A dense F16 weight is decoded once to FP32: same values as cpu_scalar's
- * per-call decode, the additions in another order. */
-enum { F16_N_IN = 70, F16_N_OUT = 9 };
+/* A dense F16 weight is decoded once: n_in 70 to FP32 (same values as
+ * cpu_scalar's per-call decode, the additions in another order, `tol` 1e-3
+ * absolute), n_in 64 to int8 weights on int8 activations (`tol` relative to
+ * the largest output). */
+enum { F16_N_MAX = 70, F16_N_OUT = 9 };
 
-static int f16_case(struct geist_backend *be) {
-    alignas(64) static uint16_t raw[F16_N_OUT * F16_N_IN];
-    static float                x[F16_N_IN], y[F16_N_OUT], want[F16_N_OUT];
+static int f16_case(struct geist_backend *be, size_t F16_N_IN, float tol) {
+    alignas(64) static uint16_t raw[F16_N_OUT * F16_N_MAX];
+    static float                x[F16_N_MAX], y[F16_N_OUT], want[F16_N_OUT];
     int                         fails = 0;
     /* halves with exponent 13..17 (0.25 .. 8) and a random mantissa and sign */
     for (size_t i = 0; i < F16_N_OUT * F16_N_IN; i++) {
@@ -161,7 +164,7 @@ static int f16_case(struct geist_backend *be) {
     }
     struct geist_weight w = {
             .raw        = raw,
-            .raw_nbytes = sizeof(raw),
+            .raw_nbytes = F16_N_OUT * F16_N_IN * sizeof(raw[0]),
             .n_in       = F16_N_IN,
             .n_out      = F16_N_OUT,
             .dtype      = (uint16_t) GEIST_DTYPE_F16,
@@ -170,7 +173,7 @@ static int f16_case(struct geist_backend *be) {
     exact.flags               = GEIST_W_EXACT;
     enum geist_status s       = be->desc->vtbl->resolve_weight(be, &w);
     fails += check(s == GEIST_OK && w.linear_m1 != nullptr && w.aux_fp32 != nullptr,
-                   "resolve_weight(F16) attaches the FP32 copy");
+                   "resolve_weight(F16) attaches a copy");
     s = be->desc->vtbl->resolve_weight(be, &exact);
     fails += check(s == GEIST_OK && exact.linear_m1 != nullptr && exact.aux_fp32 == nullptr &&
                            exact.linear_m1 != w.linear_m1,
@@ -180,15 +183,18 @@ static int f16_case(struct geist_backend *be) {
     }
     w.linear_m1(x, &w, be, y);
     exact.linear_m1(x, &exact, be, want);
-    float worst = 0.0f;
+    float worst = 0.0f, big = F16_N_IN % 32 == 0 ? 0.0f : 1.0f;
     for (size_t r = 0; r < F16_N_OUT; r++) {
         const float d = y[r] > want[r] ? y[r] - want[r] : want[r] - y[r];
         worst         = d > worst ? d : worst;
+        if (F16_N_IN % 32 == 0 && (want[r] > big || -want[r] > big)) {
+            big = want[r] > 0 ? want[r] : -want[r];
+        }
     }
-    fails += check(worst < 1e-3f, "F16 decoded once matches cpu_scalar's kernel to 1e-3");
-    static float x2[2 * F16_N_IN], y2[2 * F16_N_OUT];
-    memcpy(x2, x, sizeof(x));
-    memcpy(x2 + F16_N_IN, x, sizeof(x));
+    fails += check(worst < tol * big, "F16 decoded once matches cpu_scalar's kernel");
+    static float x2[2 * F16_N_MAX], y2[2 * F16_N_OUT];
+    memcpy(x2, x, F16_N_IN * sizeof(float));
+    memcpy(x2 + F16_N_IN, x, F16_N_IN * sizeof(float));
     w.linear_mN(2, x2, &w, be, y2);
     fails += check(memcmp(y2, y, sizeof(y)) == 0 && memcmp(y2 + F16_N_OUT, y, sizeof(y)) == 0,
                    "F16 linear_mN equals linear_m1 per row");
@@ -243,7 +249,8 @@ int main(void) {
     fails += check(bad == 0, "striped ternary dot equals sum(w * x)");
 
     fails += i2s_case(be);
-    fails += f16_case(be);
+    fails += f16_case(be, 70, 1e-3f);
+    fails += f16_case(be, 64, 2e-2f);
 
     geist_backend_destroy(be);
     if (fails == 0) {

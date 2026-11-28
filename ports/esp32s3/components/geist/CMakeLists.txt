@@ -11,7 +11,8 @@ set(GEIST_MAKE_ARGS -s -C "${GEIST_ROOT}" TARGET=linux OPENMP=0 BACKENDS=cpu_xte
                     GEMM_PROVIDER=native TOWERS=0 DECKNET=1)
 
 set(geist_srcs "shim/mman_shim.c" "${GEIST_ROOT}/src/backends/cpu_xtensa/pie_tern.S"
-               "${GEIST_ROOT}/src/backends/cpu_xtensa/pie_i2s.S")
+               "${GEIST_ROOT}/src/backends/cpu_xtensa/pie_i2s.S"
+               "${GEIST_ROOT}/src/backends/cpu_xtensa/pie_q8.S")
 set(geist_defs "")
 if(NOT CMAKE_BUILD_EARLY_EXPANSION)
     execute_process(COMMAND make ${GEIST_MAKE_ARGS} print-lib-sources
