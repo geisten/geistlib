@@ -180,6 +180,16 @@ the model's two regions. 120 MHz PSRAM needs the flash at 120 MHz as well,
 since both share the MSPI core clock (`sdkconfig.psram120`). The logits are
 unchanged by either setting: largest deviation 5.96e-07 in every run.
 
+## Prefill
+
+`linear_mN` of an I2_S weight reads each row once and dots it with up to
+eight tokens (bit-identical to `linear_m1` per token; the unit test checks
+11 tokens). Measured on the command model of tern_lm (2 layers, d 256, 30
+commands, 2026-11-28): prefill per command from PSRAM 83.3 -> 80.3 ms, from
+flash 91.7 -> 78.0 ms. Small from PSRAM because one weight here (16 to
+48 kB) already fits the 64 kB data cache, so calling `linear_m1` per token
+re-read it from the cache, not from PSRAM.
+
 ## Primitives
 
 `rmsnorm` is the backend's own (`elementwise.c`): `cpu_scalar` sums the

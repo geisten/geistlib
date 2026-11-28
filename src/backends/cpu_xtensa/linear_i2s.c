@@ -106,13 +106,49 @@ static void cpu_xtensa_linear_i2s_m1(const float               *x,
     }
 }
 
+/* Prefill: each row is read once and dotted with up to XT_MN_CHUNK tokens.
+ * Calling m1 per token read every weight once per token from PSRAM; a row
+ * (n_in / 4 bytes) now stays in the cache for the whole chunk. The integer
+ * dots and the scaling are m1's, so the result is bit-identical to it.
+ * The chunk bounds the stack: XT_MN_CHUNK * n_in bytes. */
+constexpr size_t XT_MN_CHUNK = 8;
+
 static void cpu_xtensa_linear_i2s_mN(size_t                     m,
                                      const float               *x,
                                      const struct geist_weight *w,
                                      struct geist_backend      *be,
                                      float                     *y) {
-    for (size_t i = 0; i < m; i++) {
-        cpu_xtensa_linear_i2s_m1(x + i * (size_t) w->n_in, w, be, y + i * (size_t) w->n_out);
+    (void) be;
+    const size_t   n_in      = (size_t) w->n_in;
+    const size_t   n_out     = (size_t) w->n_out;
+    const size_t   row_bytes = n_in / 4;
+    const uint8_t *raw       = (const uint8_t *) w->raw;
+    const float    ts        = i2s_scale(w);
+    int8_t        *xq        = (int8_t *) __builtin_alloca_with_align(
+            XT_MN_CHUNK * n_in + XT_VEC_BYTES, 8 * XT_VEC_BYTES);
+    const bool prof = cpu_xtensa_profile_on;
+    for (size_t i0 = 0; i0 < m; i0 += XT_MN_CHUNK) {
+        const size_t   mc = m - i0 < XT_MN_CHUNK ? m - i0 : XT_MN_CHUNK;
+        float          scale[XT_MN_CHUNK];
+        int32_t        sum[XT_MN_CHUNK];
+        const uint64_t t0 = prof ? cpu_xtensa_profile_now() : 0;
+        memset(xq + mc * n_in, 0, XT_VEC_BYTES);
+        for (size_t t = 0; t < mc; t++) {
+            scale[t] = ts * cpu_xtensa_quantize_act_row(n_in, x + (i0 + t) * n_in, xq + t * n_in, &sum[t]);
+        }
+        const uint64_t t1 = prof ? cpu_xtensa_profile_now() : 0;
+        float         *yc = y + i0 * n_out;
+        for (size_t r = 0; r < n_out; r++) {
+            const uint8_t *row = raw + r * row_bytes;
+            for (size_t t = 0; t < mc; t++) {
+                yc[t * n_out + r] =
+                        (float) (cpu_xtensa_i2s_row_dot(n_in, row, xq + t * n_in) - sum[t]) * scale[t];
+            }
+        }
+        if (prof) {
+            cpu_xtensa_profile_add(CPU_XTENSA_PROF_I2S_QUANT, t0 + (cpu_xtensa_profile_now() - t1));
+            cpu_xtensa_profile_add(CPU_XTENSA_PROF_I2S_DOT, t1);
+        }
     }
 }
 

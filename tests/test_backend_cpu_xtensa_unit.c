@@ -122,14 +122,22 @@ static int i2s_case(struct geist_backend *be) {
     fails += check(bad_int == 0, "I2_S row dot equals the trit-by-trit sum");
     fails += check(bad_f == 0, "I2_S linear_m1 equals dot * tensor_scale * max|x| / 127");
 
-    /* mN is m1 per token. */
-    static float x2[2 * I2S_N_IN], y2[2 * I2S_N_OUT];
-    memcpy(x2, x, sizeof(x));
-    for (size_t i = 0; i < I2S_N_IN; i++) {
-        x2[I2S_N_IN + i] = -0.5f * x[I2S_N_IN - 1 - i];
+    /* mN gives m1's result for every token, also past its chunk of 8. */
+    enum { M = 11 };
+    static float x2[M * I2S_N_IN], y2[M * I2S_N_OUT], y1[I2S_N_OUT];
+    for (size_t t = 0; t < M; t++) {
+        for (size_t i = 0; i < I2S_N_IN; i++) {
+            x2[t * I2S_N_IN + i] = t == 0 ? x[i] : (float) ((int) t - 5) * 0.3f * x[(i * 7 + t) % I2S_N_IN];
+        }
     }
-    w.linear_mN(2, x2, &w, be, y2);
-    fails += check(memcmp(y2, y, sizeof(y)) == 0, "I2_S linear_mN row 0 equals linear_m1");
+    w.linear_mN(M, x2, &w, be, y2);
+    int bad_mn = 0;
+    for (size_t t = 0; t < M; t++) {
+        w.linear_m1(x2 + t * I2S_N_IN, &w, be, y1);
+        bad_mn += memcmp(y2 + t * I2S_N_OUT, y1, sizeof(y1)) != 0;
+    }
+    fails += check(bad_mn == 0 && memcmp(y2, y, sizeof(y)) == 0,
+                   "I2_S linear_mN equals linear_m1 for each of 11 tokens");
 
     /* A weight at an address the vector loads cannot take keeps cpu_scalar's
      * kernels: same shape, raw one byte further. */
