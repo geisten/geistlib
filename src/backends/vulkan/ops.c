@@ -4398,7 +4398,8 @@ static_assert(sizeof(struct vk_attn_part_q8_push) == sizeof(uint32_t[16]),
                                                  enum geist_status                 *status) {
     struct vk_state *stt = be->state;
     const uint32_t   qh = p->n_q_heads, kvh = p->n_kv_heads, hd = p->head_dim;
-    if (p->n_kv <= 192u || hd > VK_ATTN_PART_MAX_HEAD_DIM || (p->q_offset & 3u) != 0u ||
+    if (kvh == 0u || qh < kvh /* the caller's geometry check; the analyzer's divisors */ ||
+        p->n_kv <= 192u || hd > VK_ATTN_PART_MAX_HEAD_DIM || (p->q_offset & 3u) != 0u ||
         stt->pipes[VK_PIPE_ATTN_PART_Q8] == VK_NULL_HANDLE ||
         stt->pipes[VK_PIPE_ATTN_COMB] == VK_NULL_HANDLE) {
         return false;
