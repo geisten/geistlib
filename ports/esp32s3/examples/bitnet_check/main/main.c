@@ -16,7 +16,9 @@
  *      profile (attention / ffn / head) and the backend's own (primitives
  *      and linear kernels) over the timed steps, next to the cost of the
  *      ternary linears alone at this model's shapes. A third run keeps the
- *      KV cache in FP32 instead of the default int8.
+ *      KV cache in FP32 instead of the default int8. The data cache
+ *      prefetches lines on its own (DCache autoload), and
+ *      sdkconfig.psram120 builds the same check at 120 MHz.
  *
  * Ends with the line "===== done =====".
  */
@@ -35,7 +37,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "esp32s3/rom/cache.h"
 #include "esp_heap_caps.h"
+#include "sdkconfig.h"
 #include "esp_partition.h"
 #include "esp_system.h"
 #include "esp_timer.h"
@@ -295,6 +299,27 @@ static void run_model(struct geist_backend *be,
     geist_model_destroy(m);
 }
 
+/* DCache autoload: after a miss in the two regions the cache fetches the
+ * following lines by itself. Off at boot. Measured on this board
+ * (2026-11-28, PSRAM 80 MHz): the I2_S row dots from PSRAM went from 6.1 to
+ * 5.1 ms per token, 85.9 to 94.0 tokens/s; sizes 0..2 of the register's
+ * 2-bit field gave less. The ROM header says "do not call in an SDK
+ * application": a port-level choice of this example, not the library's. */
+static void dcache_autoload(int size, const void *a, size_t na, const void *b, size_t nb) {
+    Cache_Disable_DCache_Autoload();
+    const struct autoload_region_config r0 = {.region = 0, .ena = 1, .addr = (uint32_t) a, .size = na};
+    const struct autoload_region_config r1 = {.region = 1, .ena = 1, .addr = (uint32_t) b, .size = nb};
+    const struct autoload_config        c  = {.ena     = 1,
+                                              .order   = CACHE_AUTOLOAD_POSITIVE,
+                                              .trigger = CACHE_AUTOLOAD_MISS_TRIGGER,
+                                              .size    = (uint8_t) size};
+    const int rc0 = Cache_Config_DCache_Region_Autoload(&r0);
+    const int rc1 = Cache_Config_DCache_Region_Autoload(&r1);
+    Cache_Config_DCache_Autoload(&c);
+    Cache_Enable_DCache_Autoload();
+    printf("# DCache autoload size %d on (regions: %d %d)\n", size, rc0, rc1);
+}
+
 static void check_model(void) {
     struct geist_backend *be = nullptr;
     if (geist_backend_create("auto", nullptr, nullptr, &be) != GEIST_OK || be == nullptr) {
@@ -315,9 +340,10 @@ static void check_model(void) {
     }
     /* The reader takes the tensors' extent from the header; the partition's
      * unused tail is never read. */
+    void *copy = heap_caps_aligned_alloc(64, part->size, MALLOC_CAP_SPIRAM);
+    dcache_autoload(3, map, part->size, copy != nullptr ? copy : map, part->size);
     run_model(be, map, part->size, "flash", GEIST_KV_AUTO);
 
-    void *copy = heap_caps_aligned_alloc(64, part->size, MALLOC_CAP_SPIRAM);
     if (copy != nullptr) {
         memcpy(copy, map, part->size);
         run_model(be, copy, part->size, "PSRAM", GEIST_KV_AUTO);
@@ -332,6 +358,16 @@ static void check_model(void) {
 
 void app_main(void) {
     printf("\n===== geistlib %s on the ESP32-S3: BitNet b1.58 =====\n", geist_version_string());
+    /* CONFIG_ESPTOOLPY_FLASHFREQ stays "80m" at 120 MHz (the image header's
+     * value; the timing tuning raises it at boot). */
+    printf("# PSRAM clock %d MHz, flash %d MHz\n",
+           CONFIG_SPIRAM_SPEED,
+#if CONFIG_ESPTOOLPY_FLASHFREQ_120M
+           120
+#else
+           80
+#endif
+    );
     /* The library's forward profiler, read once from the environment. Its
      * cost is two clock reads per stage, far below a millisecond per token. */
     setenv("GEIST_PROFILE_FORWARD", "1", 1);

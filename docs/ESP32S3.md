@@ -41,9 +41,9 @@ weights are noise, so this says nothing about language):
 | PIE I2_S row dot against a trit-by-trit sum, 200 rows of 768 | exact; 1.12 ns per weight from internal RAM |
 | PIE int8 row dot of the head against a plain sum, 200 rows of 768 | exact |
 | Top logit of 12 greedy steps against a host run of `cpu_xtensa` | largest deviation 5.96e-07: flash, PSRAM, and PSRAM with an FP32 KV cache |
-| Decode, model read from mapped flash | 19.5 ms per token, 51.2 tokens/s |
-| Decode, model copied to PSRAM | 11.6 ms per token, 85.9 tokens/s |
-| Decode, PSRAM, KV cache in FP32 instead of int8 | 11.0 ms per token, 90.8 tokens/s |
+| Decode, model read from mapped flash | 18.6 ms per token, 53.7 tokens/s (120 MHz: 13.9 ms, 72.1) |
+| Decode, model copied to PSRAM | 10.7 ms per token, 93.8 tokens/s (120 MHz: 8.6 ms, 116.4) |
+| Decode, PSRAM, KV cache in FP32 instead of int8 | 10.1 ms per token, 98.8 tokens/s (120 MHz: 8.0 ms, 124.8) |
 | Prefill of 5 tokens | 240.2 ms from flash (first touch), 30.7 ms from PSRAM |
 | Load | 220 ms from flash, 221 ms from PSRAM (the head is quantized at load) |
 
@@ -74,6 +74,8 @@ How the rate got here, same board, same model, PSRAM, 2026-11-27/28:
 | F16 head decoded once to FP32 | 42.2 |
 | rmsnorm in float; data cache 64 kB with 64-byte lines; flash in QIO | 65.5 |
 | head as int8 in internal RAM (W8A8) | 85.9 |
+| DCache autoload, size 3 | 93.8 |
+| PSRAM and flash at 120 MHz (`sdkconfig.psram120`, experimental) | 116.4 |
 
 The last row is three changes in one run; only the rmsnorm share is
 separable (the final norm went from 0.26 to 0.04 ms). From flash the same
@@ -159,6 +161,25 @@ tokens. `GEIST_Q8_LMHEAD=0` keeps the FP32 path. A vocabulary of 1024 at
 d 256 is 257 kB of int8, about all the internal heap has (139 kB stayed free
 with this model); whether it fits beside a trained model is untested.
 
+## Reading weights faster
+
+Two settings of the port, no change to the library. Measured on one board,
+2026-11-28, the model in PSRAM, one run each:
+
+| Setting | I2_S row dots, ms per token | tokens/s |
+|---|---|---|
+| PSRAM 80 MHz | 6.11 | 85.9 |
+| PSRAM 80 MHz, DCache autoload size 3 | 5.13 | 94.0 |
+| PSRAM 120 MHz | 4.83 | 102.4 |
+| PSRAM 120 MHz, DCache autoload size 3 | 3.71 | 115.8 |
+
+Autoload sizes 0, 1 and 2 gave 89.9, 92.1 and 93.3 tokens/s at 80 MHz. The
+autoload is configured through the ROM (`Cache_Config_DCache_Autoload`),
+whose header asks applications not to call it; `bitnet_check` does it for
+the model's two regions. 120 MHz PSRAM needs the flash at 120 MHz as well,
+since both share the MSPI core clock (`sdkconfig.psram120`). The logits are
+unchanged by either setting: largest deviation 5.96e-07 in every run.
+
 ## Primitives
 
 `rmsnorm` is the backend's own (`elementwise.c`): `cpu_scalar` sums the
@@ -181,8 +202,12 @@ from `malloc`. `bitnet_check` therefore lets `malloc` use the PSRAM
 ## Open
 
 - No trained model has run on the chip, only the synthetic one.
-- Reading the weights sets the token rate: a faster PSRAM clock or cache
-  preloading are untried.
+- Reading the weights still sets the token rate: the I2_S row dots take
+  3.7 ms per token from PSRAM at 120 MHz with autoload, 2.3 from internal
+  RAM. Manual preload of the next layer's weights is untried.
+- 120 MHz octal PSRAM is experimental in ESP-IDF 5.5 and can fail after a
+  temperature drift of about 20 degrees C; it ran on one board at room
+  temperature, not under heat or for long.
 - The int8 KV path of the arch layer costs more here than an FP32 cache at
   this context length (40 tokens); at long contexts the comparison is open.
 - A llama-architecture file with I2_S weights does not load on any backend:
