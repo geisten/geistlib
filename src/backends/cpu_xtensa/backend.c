@@ -182,5 +182,8 @@ const struct geist_backend_descriptor geist_backend_cpu_xtensa =
                                          .max_m             = GEIST_QUANT_M_CAP,
                                          .dn_subchunk       = true,
                                          .kv_f16_attention  = true,
-                                         .preferred_kv_mode = GEIST_KV_INT8,
+                                         /* FP32: faster than the int8 cache on the chip at
+                                          * the contexts measured (docs/ESP32S3.md, "KV
+                                          * cache"); four times its bytes. */
+                                         .preferred_kv_mode = GEIST_KV_FP32,
                                  });

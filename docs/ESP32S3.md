@@ -190,6 +190,27 @@ flash 91.7 -> 78.0 ms. Small from PSRAM because one weight here (16 to
 48 kB) already fits the 64 kB data cache, so calling `linear_m1` per token
 re-read it from the cache, not from PSRAM.
 
+## KV cache
+
+`cpu_xtensa` asks for an FP32 KV cache by default (`preferred_kv_mode`);
+`GEIST_KV_INT8=1` or `kv_mode = GEIST_KV_INT8` takes the int8 one. Measured
+on one board (2026-11-28, PSRAM 80 MHz, tern_lm's command model, 2 layers,
+contexts up to about 30, 30 commands):
+
+| KV cache | ms per command | ms per generated token |
+|---|---|---|
+| FP32 | 113.6 to 113.7 (three runs) | 8.6 |
+| int8, the architecture's host loop | 130.4 to 136.6 (three runs) | 9.4 |
+
+Over the 30 commands the int8 cache spent 412 ms appending (quantization,
+newlib's lrintf at 286 ns a value, the rotation) and 114 ms rotating Q and
+the output, against 45 ms appending for FP32. A backend kernel for the int8
+attention (one core, round.s, PIE dots) was built and equalled the host
+loop to 6e-7, but gave no measurable gain (137.0 and 130.9 ms against
+130.4 and 135.3, two runs each; the pool's thread count made no
+difference either) and is not in the tree. Open: long contexts, where
+the cache's size, four times int8's, starts to matter.
+
 ## Primitives
 
 `rmsnorm` is the backend's own (`elementwise.c`): `cpu_scalar` sums the
@@ -221,8 +242,8 @@ from `malloc`. `bitnet_check` therefore lets `malloc` use the PSRAM
 - 120 MHz octal PSRAM is experimental in ESP-IDF 5.5 and can fail after a
   temperature drift of about 20 degrees C; it ran on one board at room
   temperature, not under heat or for long.
-- The int8 KV path of the arch layer costs more here than an FP32 cache at
-  this context length (40 tokens); at long contexts the comparison is open.
+- The int8 KV cache costs more here than FP32 at short contexts; FP32 is
+  the default now (see "KV cache"). Long contexts are unmeasured.
 - A llama-architecture file with I2_S weights does not load on any backend:
   the loader's RoPE row permutation rejects the tensor's 4-byte tail.
 - Every `cpu_scalar` kernel is float. The chip has a single-precision FPU and

@@ -16,7 +16,7 @@
  *      profile (attention / ffn / head) and the backend's own (primitives
  *      and linear kernels) over the timed steps, next to the cost of the
  *      ternary linears alone at this model's shapes. A third run keeps the
- *      KV cache in FP32 instead of the default int8. The data cache
+ *      KV cache in FP32, the backend's default (the first two ask for int8). The data cache
  *      prefetches lines on its own (DCache autoload), and
  *      sdkconfig.psram120 builds the same check at 120 MHz.
  *
@@ -193,7 +193,7 @@ static void check_parts(void) {
 /* ---- 2. and 3. the model ---- */
 
 /* Prompt ids and the top logit of each greedy step, from
- *   GEIST_DUMP_BACKEND=cpu_xtensa dump_geist_greedy synth-bitnet.gguf ids.bin 12
+ *   GEIST_KV_INT8=1 GEIST_DUMP_BACKEND=cpu_xtensa dump_geist_greedy synth-bitnet.gguf ids.bin 12
  * on an M1 Max (2026-11-28; with GEIST_Q8_LMHEAD=0 it reproduces the
  * x86-64 run of 2026-11-27 to 1e-6). The head is the int8 copy (W8A8). The
  * file's embedding rows repeat every four tokens, so the top two logits tie;
@@ -202,7 +202,7 @@ static const geist_token_t PROMPT[] = {1, 270, 265, 300, 280};
 static const float         WANT[12] = {0.372620f, 1.313450f, 1.699013f, 1.783927f,
                                        1.730859f, 1.581042f, 1.447469f, 1.341752f,
                                        1.211130f, 1.135974f, 1.072354f, 0.993175f};
-/* The same run with the KV cache in FP32 (GEIST_KV_INT8=0 GEIST_KV_F16=0). */
+/* The same run with the KV cache in FP32, the backend's default. */
 static const float WANT_FP32[12] = {0.393287f, 1.299547f, 1.730493f, 1.801213f,
                                     1.703057f, 1.575957f, 1.461469f, 1.339252f,
                                     1.224120f, 1.136172f, 1.048042f, 1.002372f};
@@ -342,11 +342,11 @@ static void check_model(void) {
      * unused tail is never read. */
     void *copy = heap_caps_aligned_alloc(64, part->size, MALLOC_CAP_SPIRAM);
     dcache_autoload(3, map, part->size, copy != nullptr ? copy : map, part->size);
-    run_model(be, map, part->size, "flash", GEIST_KV_AUTO);
+    run_model(be, map, part->size, "flash", GEIST_KV_INT8);
 
     if (copy != nullptr) {
         memcpy(copy, map, part->size);
-        run_model(be, copy, part->size, "PSRAM", GEIST_KV_AUTO);
+        run_model(be, copy, part->size, "PSRAM", GEIST_KV_INT8);
         run_model(be, copy, part->size, "PSRAM, KV in FP32", GEIST_KV_FP32);
         heap_caps_free(copy);
     } else {
