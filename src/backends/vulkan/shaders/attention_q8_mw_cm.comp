@@ -1,0 +1,8 @@
+#version 450
+#extension GL_GOOGLE_include_directive : enable
+
+/* Multi-subgroup tensor-core prefill attention over the INT8 / INT4 KV cache
+ * (#613), head_dim 256. Body and notes: attention_f16_mw_body.glsl. */
+#define HD 256
+#define KV_Q8 1
+#include "attention_f16_mw_body.glsl"
