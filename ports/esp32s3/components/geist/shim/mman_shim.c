@@ -8,6 +8,10 @@
 
 #include "esp_heap_caps.h"
 
+/* A mapping starts on a page: safe_free (src/base/heap.c) tells one from a
+ * malloc block by that, and takes 4096 where sysconf has no page size. */
+#define SHIM_PAGE 4096
+
 void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off) {
     (void) addr;
     (void) prot;
@@ -16,9 +20,9 @@ void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off) {
         errno = ENOSYS;
         return MAP_FAILED;
     }
-    void *p = heap_caps_aligned_alloc(64, len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    void *p = heap_caps_aligned_alloc(SHIM_PAGE, len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (p == NULL) {
-        p = heap_caps_aligned_alloc(64, len, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        p = heap_caps_aligned_alloc(SHIM_PAGE, len, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     }
     if (p == NULL) {
         errno = ENOMEM;
