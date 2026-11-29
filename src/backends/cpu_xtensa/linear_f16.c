@@ -29,10 +29,6 @@
 
 #include <math.h>
 
-#if defined(ESP_PLATFORM)
-#include "esp_heap_caps.h"
-#endif
-
 /* Four accumulators: the FPU's multiply-add has a latency of several
  * cycles, and one chain would wait on it. */
 static void cpu_xtensa_linear_f16_m1(const float               *x,
@@ -125,16 +121,9 @@ static bool cpu_xtensa_linear_q8_bind(struct geist_weight *w) {
         return false;
     }
     const size_t bytes = n_in * n_out + n_out * sizeof(float);
-#if defined(ESP_PLATFORM)
-    /* ponytail: internal RAM first, PSRAM when it does not fit (a 1024 x 256
-     * head is 257 kB, about all the internal heap has). free() releases both. */
-    int8_t *wq = heap_caps_aligned_alloc(16, bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-    if (wq == nullptr) {
-        wq = heap_alloc_aligned(bytes, OPTIMAL_ALIGNMENT);
-    }
-#else
-    int8_t *wq = heap_alloc_aligned(bytes, OPTIMAL_ALIGNMENT);
-#endif
+    /* Internal RAM on the chip while it fits (a 1024 x 256 head is 257 kB,
+     * about all the internal heap has), PSRAM otherwise. */
+    int8_t *wq = heap_alloc_hot_aligned(bytes, OPTIMAL_ALIGNMENT);
     if (wq == nullptr) {
         return false;
     }

@@ -43,6 +43,12 @@ void *heap_calloc_aligned(size_t count, size_t size, size_t alignment);
  * overflow or on a zero count/size. */
 void *heap_alloc_n_aligned(size_t count, size_t size, size_t alignment);
 
+/* heap_alloc_aligned for a block a kernel reads on every token. Where the
+ * platform has faster and slower RAM (ESP-IDF: internal RAM and PSRAM) it
+ * comes from the faster one while it fits, else as heap_alloc_aligned;
+ * everywhere else it is heap_alloc_aligned. */
+void *heap_alloc_hot_aligned(size_t size, size_t alignment);
+
 /* Successful heap_alloc_aligned calls since process start. Hot paths are
  * specified allocation-free (include/geist_weight.h, src/engine/sampler.h);
  * a bench or test asserts a zero delta across its measured loop instead of

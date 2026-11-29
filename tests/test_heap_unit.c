@@ -176,6 +176,23 @@ int main(void) {
         safe_free((void **) &s);
     }
 
+    /* ---- heap_alloc_hot_aligned: heap_alloc_aligned's contract ---------- */
+    {
+        const uint64_t n = heap_alloc_count();
+        void          *h = heap_alloc_hot_aligned(100, 0);
+        CHECK(h != nullptr && (uintptr_t) h % (uintptr_t) OPTIMAL_ALIGNMENT == 0 &&
+                      heap_alloc_count() == n + 1,
+              "hot alloc: aligned and counted");
+        memset(h, 0xA5, 100);
+        safe_free(&h);
+        CHECK(heap_alloc_hot_aligned(0, 0) == nullptr, "hot alloc: zero size");
+        CHECK(heap_alloc_hot_aligned(64, 48) == nullptr, "hot alloc: alignment not a power of two");
+        heap_fail_allocations(true);
+        void *f = heap_alloc_hot_aligned(100, 0);
+        heap_fail_allocations(false);
+        CHECK(f == nullptr, "hot alloc: fails with the test hook");
+    }
+
     printf("PASS: heap alloc/calloc/alloc_n — zero/overflow/alignment guards, "
            "including the array macros at the SIZE_MAX boundary\n");
     return GEIST_TEST_PASS;
