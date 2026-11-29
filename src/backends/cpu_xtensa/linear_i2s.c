@@ -27,28 +27,53 @@ constexpr size_t XT_VEC_BYTES       = 16;
 
 /* noinline for the reason cpu_x86 gives: one compiled instance, one
  * rounding of max / 127 for every caller. */
+/* Rounds half away from zero like cpu_x86: q - 0.5f and q + (-0.5f) are the
+ * same IEEE operation, so selecting the half (movt.s) instead of branching
+ * keeps the result bit-identical. */
+static inline int32_t xt_quant_one(float q) {
+    const float h  = q < 0.0f ? -0.5f : 0.5f;
+    int32_t     qi = (int32_t) (q + h);
+    qi             = qi > 127 ? 127 : qi;
+    return qi < -128 ? -128 : qi;
+}
+
+/* Four independent chains per loop: one chain stalled on the FPU latency
+ * (abs.s -> olt.s -> movt.s); measured on the chip 111 -> 80 ns per value
+ * (2026-11-29, row of 768 in internal RAM). The max is
+ * exact, so splitting it does not change it. */
 [[gnu::noinline]] float
 cpu_xtensa_quantize_act_row(size_t n_in, const float *x, int8_t *xq, int32_t *sum_out) {
-    float max_abs = 1e-5f;
-    for (size_t i = 0; i < n_in; i++) {
-        const float a = fabsf(x[i]);
-        if (a > max_abs) {
-            max_abs = a;
-        }
+    float  m0 = 1e-5f, m1 = 1e-5f, m2 = 1e-5f, m3 = 1e-5f;
+    size_t i  = 0;
+    for (; i + 4 <= n_in; i += 4) {
+        const float a0 = fabsf(x[i]), a1 = fabsf(x[i + 1]), a2 = fabsf(x[i + 2]), a3 = fabsf(x[i + 3]);
+        m0 = a0 > m0 ? a0 : m0;
+        m1 = a1 > m1 ? a1 : m1;
+        m2 = a2 > m2 ? a2 : m2;
+        m3 = a3 > m3 ? a3 : m3;
     }
+    for (; i < n_in; i++) {
+        const float a = fabsf(x[i]);
+        m0            = a > m0 ? a : m0;
+    }
+    m0                    = m1 > m0 ? m1 : m0;
+    m2                    = m3 > m2 ? m3 : m2;
+    const float max_abs   = m2 > m0 ? m2 : m0;
     const float act_scale = 127.0f / max_abs;
     int32_t     sum       = 0;
-    for (size_t i = 0; i < n_in; i++) {
-        const float q  = x[i] * act_scale;
-        int32_t     qi = (int32_t) (q < 0.0f ? q - 0.5f : q + 0.5f);
-        if (qi > 127) {
-            qi = 127;
-        }
-        if (qi < -128) {
-            qi = -128;
-        }
-        xq[i] = (int8_t) qi;
-        sum  += qi;
+    for (i = 0; i + 4 <= n_in; i += 4) {
+        const int32_t q0 = xt_quant_one(x[i] * act_scale), q1 = xt_quant_one(x[i + 1] * act_scale);
+        const int32_t q2 = xt_quant_one(x[i + 2] * act_scale), q3 = xt_quant_one(x[i + 3] * act_scale);
+        xq[i]     = (int8_t) q0;
+        xq[i + 1] = (int8_t) q1;
+        xq[i + 2] = (int8_t) q2;
+        xq[i + 3] = (int8_t) q3;
+        sum += q0 + q1 + q2 + q3;
+    }
+    for (; i < n_in; i++) {
+        const int32_t q = xt_quant_one(x[i] * act_scale);
+        xq[i]           = (int8_t) q;
+        sum += q;
     }
     *sum_out = sum;
     return max_abs / 127.0f;
@@ -111,6 +136,8 @@ static void cpu_xtensa_linear_i2s_m1(const float               *x,
  * (n_in / 4 bytes) now stays in the cache for the whole chunk. The integer
  * dots and the scaling are m1's, so the result is bit-identical to it.
  * The chunk bounds the stack: XT_MN_CHUNK * n_in bytes. */
+/* 16 or 32 measured the same (2026-11-29, prompts of 33 tokens): the dots
+ * are bound by the kernel, not by reading the rows. */
 constexpr size_t XT_MN_CHUNK = 8;
 
 static void cpu_xtensa_linear_i2s_mN(size_t                     m,

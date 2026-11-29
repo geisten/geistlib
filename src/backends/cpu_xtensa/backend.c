@@ -156,8 +156,19 @@ xt_relu_squared(struct geist_backend *be, const struct geist_tensor *x, struct g
                                                     size_t                     q_offset,
                                                     size_t                     sliding_window,
                                                     struct geist_tensor       *out) {
-    XT_TIMED(CPU_XTENSA_PROF_ATTENTION,
-             cpu_scalar_attention(be, q, k, v, q_offset, sliding_window, out));
+    struct geist_host_attn a;
+    if (geist_host_attn_views(be, q, k, v, out, &a) != GEIST_OK || a.f16 || a.n_kv == 0) {
+        XT_TIMED(CPU_XTENSA_PROF_ATTENTION,
+                 cpu_scalar_attention(be, q, k, v, q_offset, sliding_window, out));
+    }
+    const bool     prof = cpu_xtensa_profile_on;
+    const uint64_t t0   = prof ? cpu_xtensa_profile_now() : 0;
+    cpu_xtensa_attention_f32(a.n_q, a.n_kv, q_offset, a.n_q_heads, a.n_kv_heads, a.head_dim,
+                             sliding_window, a.q, (const float *) a.k, (const float *) a.v, a.out);
+    if (prof) {
+        cpu_xtensa_profile_add(CPU_XTENSA_PROF_ATTENTION, t0);
+    }
+    return GEIST_OK;
 }
 
 /* cpu_scalar's primitives, except rmsnorm (elementwise.c). */

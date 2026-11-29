@@ -22,6 +22,7 @@
 #include "test_helpers.h"
 
 #include "../src/backends/cpu_xtensa/internal.h"
+#include "../src/backends/common/gemma4_kernels.h"
 
 #include <geist.h>
 #include <geist_backend.h>
@@ -211,6 +212,39 @@ static int f16_case(struct geist_backend *be, size_t F16_N_IN, float tol) {
     return fails;
 }
 
+/* cpu_xtensa's FP32 KV attention against the shared reference: prefill,
+ * decode past one softmax block (rescale), grouped heads, sliding window,
+ * key counts not a multiple of four. Same arithmetic; the tolerance covers
+ * -ffast-math hosts, which may reassociate either loop. */
+static int attn_case(void) {
+    static const struct {
+        size_t n_q, n_kv, q_off, hq, hkv, hd, win;
+    } c[] = {
+        {13, 13, 0, 4, 4, 64, 0}, {1, 21, 20, 4, 2, 64, 0}, {1, 600, 599, 2, 2, 32, 0},
+        {9, 30, 21, 4, 1, 16, 5}, {6, 6, 0, 2, 2, 8, 0},
+    };
+    float max_err = 0.0f;
+    for (size_t ci = 0; ci < sizeof c / sizeof c[0]; ci++) {
+        const size_t nq = c[ci].n_q * c[ci].hq * c[ci].hd, nk = c[ci].n_kv * c[ci].hkv * c[ci].hd;
+        void *mem = heap_alloc_array_aligned(float, 3 * nq + 2 * nk);
+        if (mem == nullptr) {
+            return check(false, "attention case alloc");
+        }
+        float *q = mem, *a = q + nq, *b = a + nq, *k = b + nq, *v = k + nk;
+        for (size_t i = 0; i < nq; i++) q[i] = (float) ((int) (rng() % 2001) - 1000) * 1e-3f;
+        for (size_t i = 0; i < nk; i++) k[i] = (float) ((int) (rng() % 2001) - 1000) * 1e-3f;
+        for (size_t i = 0; i < nk; i++) v[i] = (float) ((int) (rng() % 2001) - 1000) * 1e-3f;
+        attention_mqa_causal_kv(c[ci].n_q, c[ci].n_kv, c[ci].q_off, c[ci].hq, c[ci].hkv, c[ci].hd, c[ci].win, q, k, v, a);
+        cpu_xtensa_attention_f32(c[ci].n_q, c[ci].n_kv, c[ci].q_off, c[ci].hq, c[ci].hkv, c[ci].hd, c[ci].win, q, k, v, b);
+        for (size_t i = 0; i < nq; i++) {
+            const float e = a[i] > b[i] ? a[i] - b[i] : b[i] - a[i];
+            max_err       = e > max_err ? e : max_err;
+        }
+        safe_free(&mem);
+    }
+    return check(max_err <= 1e-5f, "FP32 KV attention equals the reference to 1e-5");
+}
+
 int main(void) {
     int fails = 0;
 
@@ -257,6 +291,7 @@ int main(void) {
     fails += check(bad == 0, "striped ternary dot equals sum(w * x)");
 
     fails += i2s_case(be);
+    fails += attn_case();
     fails += f16_case(be, 70, 1e-3f);
     fails += f16_case(be, 64, 2e-2f);
 

@@ -123,6 +123,20 @@ struct geist_tensor;
  * aligned, n_in a multiple of 32, 16 readable bytes after x[n_in - 1]. */
 [[nodiscard]] int32_t cpu_xtensa_q8_row_dot(size_t n_in, const int8_t *w, const int8_t *x);
 
+/* Causal attention over an FP32 KV cache, bit-identical to the shared
+ * reference (attention.c). Shapes as in struct geist_host_attn. */
+void cpu_xtensa_attention_f32(size_t       n_q,
+                              size_t       n_kv,
+                              size_t       q_offset,
+                              size_t       n_q_heads,
+                              size_t       n_kv_heads,
+                              size_t       head_dim,
+                              size_t       sliding_window,
+                              const float *q,
+                              const float *k,
+                              const float *v,
+                              float       *out);
+
 #if defined(__XTENSA__)
 /* pie_q8.S: the same sum over `pairs` 32-byte pairs of vectors. */
 int32_t cpu_xtensa_pie_q8_dot32(const int8_t *w, const int8_t *x, int pairs);

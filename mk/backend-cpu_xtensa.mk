@@ -16,6 +16,7 @@ include mk/backend-cpu_scalar.mk
 endif
 
 BACKEND_SOURCES += \
+    src/backends/cpu_xtensa/attention.c \
     src/backends/cpu_xtensa/backend.c \
     src/backends/cpu_xtensa/elementwise.c \
     src/backends/cpu_xtensa/linear_f16.c \

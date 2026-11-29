@@ -190,6 +190,24 @@ flash 91.7 -> 78.0 ms. Small from PSRAM because one weight here (16 to
 48 kB) already fits the 64 kB data cache, so calling `linear_m1` per token
 re-read it from the cache, not from PSRAM.
 
+Longer prompts (tern_lm's closed-loop model B, a command plus a sensor line,
+33 tokens on average, 30 decisions, PSRAM 80 MHz, 2026-11-29): per decision
+272.3 ms, 198 of it prefill. Over the 30, of 8.2 s in the backend: I2_S row
+dots 3.8 s, attention 1.6 s, quantizing activations 0.79 s. What was tried:
+
+| Change | Result |
+|---|---|
+| Quantization: four max chains, rounding without a branch (bit-identical) | 111 -> 80 ns per value; 0.79 -> 0.64 s |
+| Chunks of 16 or 32 tokens instead of 8 | row dots 3.83 -> 3.79 / 3.78 s: bound by the kernel, kept 8 |
+| Unpacking a row to int8 once per chunk, then the int8 PIE dot | 4.4x slower (3.8 -> 16.6 s): scalar unpacking costs more than the PIE kernel's in-register one; dropped |
+| Attention: own FP32 kernel, four keys at a time, heads outermost (bit-identical to the reference on the chip) | 1.62 -> 1.45 s |
+
+The I2_S kernel spends 17 of its 27 instructions per 128 weights on
+unpacking, about 4 weights a cycle. Attention costs 5.0 us a score with the
+data in internal RAM and 6.0 us in PSRAM; of that, expf takes 1.4 us and the
+double exp sum 0.4 us. Both would need a different arithmetic to go further.
+Together 272.3 -> 261.1 ms per decision.
+
 ## KV cache
 
 `cpu_xtensa` asks for an FP32 KV cache by default (`preferred_kv_mode`);
