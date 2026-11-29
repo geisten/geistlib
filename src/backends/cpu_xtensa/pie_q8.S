@@ -6,9 +6,8 @@
  *
  * Returns sum(w[i] * x[i]) over pairs * 32 elements. w and x are 16-byte
  * aligned; the loop loads x one vector ahead, so 16 readable bytes follow
- * x[32 * pairs - 1]. Empty on every other target.
+ * x[32 * pairs - 1]. Assembled by ports/esp32s3 only.
  */
-#if defined(__XTENSA__)
     .text
     .align  4
     .global cpu_xtensa_pie_q8_dot32
@@ -28,4 +27,3 @@ cpu_xtensa_pie_q8_dot32:
     rur.accx_0      a2
     retw.n
     .size   cpu_xtensa_pie_q8_dot32, .-cpu_xtensa_pie_q8_dot32
-#endif

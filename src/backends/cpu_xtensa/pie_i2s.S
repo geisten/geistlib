@@ -10,9 +10,8 @@
  * in order): the field at bits 6-7 of w0 meets xq[0..15], that of w1
  * xq[16..31], then bits 4-5, 2-3 and 0-1 likewise. The 32-bit shift drags
  * bits across byte borders; the mask 0x03 removes them. Preconditions:
- * internal.h. Empty on every other target.
+ * internal.h. Assembled by ports/esp32s3 only.
  */
-#if defined(__XTENSA__)
     .text
     .align  4
     .global cpu_xtensa_pie_i2s_dot128
@@ -59,4 +58,3 @@ cpu_xtensa_pie_i2s_dot128:
     rur.accx_0      a2
     retw.n
     .size   cpu_xtensa_pie_i2s_dot128, .-cpu_xtensa_pie_i2s_dot128
-#endif

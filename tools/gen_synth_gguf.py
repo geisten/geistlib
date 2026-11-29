@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """gen_synth_gguf.py — hermetic synthetic GGUF for perf baselines.
 
-Writes a structurally valid `general.architecture = llama` GGUF with random
-quantized weights of a chosen geometry, so the decode/prefill hot path can be
+Writes a structurally valid `general.architecture = llama` GGUF (or, with
+--arch, a BitNet b1.58 one) with random quantized weights of a chosen geometry, so the decode/prefill hot path can be
 timed without a model download (the reference GGUFs are 0.4-3.1 GB, and a
 container or CI runner whose egress policy blocks huggingface.co cannot fetch
 them at all). The preset bonsai2-27b-pq2_0 writes a `qwen35` file instead:
@@ -62,8 +62,7 @@ QTYPES = {
     "i2_s": (36, 256, 64, ()),  # BitNet b1.58 official: no block scale, see TENSOR_TAIL
 }
 # Bytes after a tensor's blocks: I2_S keeps one f32 scale per tensor there.
-TENSOR_TAIL = {"i2_s": 4}
-I2_S_SCALE = 0.02
+TENSOR_TAIL = {"i2_s": struct.pack("<f", 0.02)}
 SCALES = (0.004, 0.002)  # d, then dmin where a format has one
 
 PRESETS = {
@@ -136,8 +135,8 @@ def tensor_bytes(rng: random.Random, qt: str, n_elems: int, fill: float | None):
             buf[off + 1::block_bytes] = bytes([hi]) * n_blocks
         yield bytes(buf)
         left -= n_blocks
-    if qt == "i2_s":
-        yield struct.pack("<f", I2_S_SCALE)
+    if qt in TENSOR_TAIL:
+        yield TENSOR_TAIL[qt]
 
 
 def build(cfg: dict, seed: int, spm: bool) -> tuple[list[bytes], list[tuple]]:
@@ -288,7 +287,7 @@ def write_gguf(path: str, meta: list[bytes], tensors: list[tuple], seed: int) ->
         for x in dims:
             n *= x
         type_id, block_elems, block_bytes, _ = QTYPES[qt]
-        nbytes = n // block_elems * block_bytes + TENSOR_TAIL.get(qt, 0)
+        nbytes = n // block_elems * block_bytes + len(TENSOR_TAIL.get(qt, b""))
         infos.append(tensor_info(name, dims, type_id, offset))
         sizes.append((n, nbytes))
         offset += aligned(nbytes)

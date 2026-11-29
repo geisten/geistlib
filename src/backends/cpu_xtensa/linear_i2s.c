@@ -17,6 +17,7 @@
 
 #include <geist_weight.h>
 
+#include "clock.h"
 #include "quant.h"
 
 #include <math.h>
@@ -25,8 +26,6 @@
 constexpr size_t XT_I2S_GROUP_ELEMS = 128;
 constexpr size_t XT_VEC_BYTES       = 16;
 
-/* noinline for the reason cpu_x86 gives: one compiled instance, one
- * rounding of max / 127 for every caller. */
 /* Rounds half away from zero like cpu_x86: q - 0.5f and q + (-0.5f) are the
  * same IEEE operation, so selecting the half (movt.s) instead of branching
  * keeps the result bit-identical. */
@@ -39,18 +38,20 @@ static inline int32_t xt_quant_one(float q) {
 
 /* Four independent chains per loop: one chain stalled on the FPU latency
  * (abs.s -> olt.s -> movt.s); measured on the chip 111 -> 80 ns per value
- * (2026-11-29, row of 768 in internal RAM). The max is
- * exact, so splitting it does not change it. */
+ * (2026-11-29, row of 768 in internal RAM). The max is exact, so splitting
+ * it does not change it. noinline for the reason cpu_x86 gives: one compiled
+ * instance, one rounding of max / 127 for every caller. */
 [[gnu::noinline]] float
 cpu_xtensa_quantize_act_row(size_t n_in, const float *x, int8_t *xq, int32_t *sum_out) {
     float  m0 = 1e-5f, m1 = 1e-5f, m2 = 1e-5f, m3 = 1e-5f;
-    size_t i  = 0;
+    size_t i = 0;
     for (; i + 4 <= n_in; i += 4) {
-        const float a0 = fabsf(x[i]), a1 = fabsf(x[i + 1]), a2 = fabsf(x[i + 2]), a3 = fabsf(x[i + 3]);
-        m0 = a0 > m0 ? a0 : m0;
-        m1 = a1 > m1 ? a1 : m1;
-        m2 = a2 > m2 ? a2 : m2;
-        m3 = a3 > m3 ? a3 : m3;
+        const float a0 = fabsf(x[i]), a1 = fabsf(x[i + 1]), a2 = fabsf(x[i + 2]),
+                    a3 = fabsf(x[i + 3]);
+        m0             = a0 > m0 ? a0 : m0;
+        m1             = a1 > m1 ? a1 : m1;
+        m2             = a2 > m2 ? a2 : m2;
+        m3             = a3 > m3 ? a3 : m3;
     }
     for (; i < n_in; i++) {
         const float a = fabsf(x[i]);
@@ -63,11 +64,12 @@ cpu_xtensa_quantize_act_row(size_t n_in, const float *x, int8_t *xq, int32_t *su
     int32_t     sum       = 0;
     for (i = 0; i + 4 <= n_in; i += 4) {
         const int32_t q0 = xt_quant_one(x[i] * act_scale), q1 = xt_quant_one(x[i + 1] * act_scale);
-        const int32_t q2 = xt_quant_one(x[i + 2] * act_scale), q3 = xt_quant_one(x[i + 3] * act_scale);
-        xq[i]     = (int8_t) q0;
-        xq[i + 1] = (int8_t) q1;
-        xq[i + 2] = (int8_t) q2;
-        xq[i + 3] = (int8_t) q3;
+        const int32_t q2 = xt_quant_one(x[i + 2] * act_scale),
+                      q3 = xt_quant_one(x[i + 3] * act_scale);
+        xq[i]            = (int8_t) q0;
+        xq[i + 1]        = (int8_t) q1;
+        xq[i + 2]        = (int8_t) q2;
+        xq[i + 3]        = (int8_t) q3;
         sum += q0 + q1 + q2 + q3;
     }
     for (; i < n_in; i++) {
@@ -105,7 +107,10 @@ static inline float i2s_scale(const struct geist_weight *w) {
 }
 
 /* The quantized row lives on the caller's stack: n_in bytes plus the vector
- * the kernel reads ahead. A linear must not allocate (geist_weight.h). */
+ * the kernel reads ahead and never multiplies. A linear must not allocate
+ * (geist_weight.h). Kept beside mN: calling mN with one token measured 98.5
+ * instead of 100.9 tokens/s on the chip (2026-11-29, bitnet_check, two runs
+ * each). */
 static void cpu_xtensa_linear_i2s_m1(const float               *x,
                                      const struct geist_weight *w,
                                      struct geist_backend      *be,
@@ -115,19 +120,18 @@ static void cpu_xtensa_linear_i2s_m1(const float               *x,
     const size_t   n_out     = (size_t) w->n_out;
     const size_t   row_bytes = n_in / 4;
     const uint8_t *raw       = (const uint8_t *) w->raw;
-    int8_t        *xq = (int8_t *) __builtin_alloca_with_align(n_in + XT_VEC_BYTES, 8 * XT_VEC_BYTES);
-    memset(xq + n_in, 0, XT_VEC_BYTES);
-    int32_t        sum   = 0;
-    const bool     prof  = cpu_xtensa_profile_on;
-    const uint64_t t0    = prof ? cpu_xtensa_profile_now() : 0;
+    int8_t    *xq   = (int8_t *) __builtin_alloca_with_align(n_in + XT_VEC_BYTES, 8 * XT_VEC_BYTES);
+    int32_t    sum  = 0;
+    const bool prof = cpu_xtensa_profile_on;
+    const uint64_t t0    = prof ? geist_now_ns() : 0;
     const float    scale = i2s_scale(w) * cpu_xtensa_quantize_act_row(n_in, x, xq, &sum);
-    const uint64_t t1    = prof ? cpu_xtensa_profile_now() : 0;
+    const uint64_t t1    = prof ? geist_now_ns() : 0;
     for (size_t r = 0; r < n_out; r++) {
         y[r] = (float) (cpu_xtensa_i2s_row_dot(n_in, raw + r * row_bytes, xq) - sum) * scale;
     }
     if (prof) {
-        cpu_xtensa_profile_add(CPU_XTENSA_PROF_I2S_QUANT, t0 + (cpu_xtensa_profile_now() - t1));
-        cpu_xtensa_profile_add(CPU_XTENSA_PROF_I2S_DOT, t1);
+        cpu_xtensa_profile_add(CPU_XTENSA_PROF_I2S_QUANT, t1 - t0);
+        cpu_xtensa_profile_add(CPU_XTENSA_PROF_I2S_DOT, geist_now_ns() - t1);
     }
 }
 
@@ -151,40 +155,41 @@ static void cpu_xtensa_linear_i2s_mN(size_t                     m,
     const size_t   row_bytes = n_in / 4;
     const uint8_t *raw       = (const uint8_t *) w->raw;
     const float    ts        = i2s_scale(w);
-    int8_t        *xq        = (int8_t *) __builtin_alloca_with_align(
-            XT_MN_CHUNK * n_in + XT_VEC_BYTES, 8 * XT_VEC_BYTES);
-    const bool prof = cpu_xtensa_profile_on;
+    int8_t        *xq   = (int8_t *) __builtin_alloca_with_align(XT_MN_CHUNK * n_in + XT_VEC_BYTES,
+                                                                 8 * XT_VEC_BYTES);
+    const bool     prof = cpu_xtensa_profile_on;
     for (size_t i0 = 0; i0 < m; i0 += XT_MN_CHUNK) {
         const size_t   mc = m - i0 < XT_MN_CHUNK ? m - i0 : XT_MN_CHUNK;
         float          scale[XT_MN_CHUNK];
         int32_t        sum[XT_MN_CHUNK];
-        const uint64_t t0 = prof ? cpu_xtensa_profile_now() : 0;
-        memset(xq + mc * n_in, 0, XT_VEC_BYTES);
+        const uint64_t t0 = prof ? geist_now_ns() : 0;
         for (size_t t = 0; t < mc; t++) {
-            scale[t] = ts * cpu_xtensa_quantize_act_row(n_in, x + (i0 + t) * n_in, xq + t * n_in, &sum[t]);
+            scale[t] = ts * cpu_xtensa_quantize_act_row(
+                                    n_in, x + (i0 + t) * n_in, xq + t * n_in, &sum[t]);
         }
-        const uint64_t t1 = prof ? cpu_xtensa_profile_now() : 0;
+        const uint64_t t1 = prof ? geist_now_ns() : 0;
         float         *yc = y + i0 * n_out;
         for (size_t r = 0; r < n_out; r++) {
             const uint8_t *row = raw + r * row_bytes;
             for (size_t t = 0; t < mc; t++) {
                 yc[t * n_out + r] =
-                        (float) (cpu_xtensa_i2s_row_dot(n_in, row, xq + t * n_in) - sum[t]) * scale[t];
+                        (float) (cpu_xtensa_i2s_row_dot(n_in, row, xq + t * n_in) - sum[t]) *
+                        scale[t];
             }
         }
         if (prof) {
-            cpu_xtensa_profile_add(CPU_XTENSA_PROF_I2S_QUANT, t0 + (cpu_xtensa_profile_now() - t1));
-            cpu_xtensa_profile_add(CPU_XTENSA_PROF_I2S_DOT, t1);
+            cpu_xtensa_profile_add(CPU_XTENSA_PROF_I2S_QUANT, t1 - t0);
+            cpu_xtensa_profile_add(CPU_XTENSA_PROF_I2S_DOT, geist_now_ns() - t1);
         }
     }
 }
 
-bool cpu_xtensa_linear_i2s_bind(struct geist_weight *w) {
-    if (w->raw == nullptr || w->n_in <= 0 || w->n_out <= 0 ||
-        (size_t) w->n_in % XT_I2S_GROUP_ELEMS != 0 || (uintptr_t) w->raw % XT_VEC_BYTES != 0) {
-        return false;
+void cpu_xtensa_linear_i2s_bind(struct geist_weight *w) {
+    static_assert(I2_S_BLOCK_ELEMS % XT_I2S_GROUP_ELEMS == 0,
+                  "the precheck's block is whole groups");
+    if ((uintptr_t) w->raw % XT_VEC_BYTES != 0) {
+        return;
     }
     w->linear_m1 = cpu_xtensa_linear_i2s_m1;
     w->linear_mN = cpu_xtensa_linear_i2s_mN;
-    return true;
 }

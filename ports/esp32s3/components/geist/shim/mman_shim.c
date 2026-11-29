@@ -33,10 +33,3 @@ int munmap(void *addr, size_t len) {
     heap_caps_free(addr);
     return 0;
 }
-
-int madvise(void *addr, size_t len, int advice) {
-    (void) addr;
-    (void) len;
-    (void) advice;
-    return 0;
-}

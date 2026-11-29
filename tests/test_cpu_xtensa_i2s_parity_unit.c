@@ -64,7 +64,11 @@ static int shape(struct geist_backend *be, size_t n_in, size_t n_out, float amp)
         bad = memcmp(y, want, n_out * sizeof(float)) != 0;
     }
     if (bad) {
-        fprintf(stderr, "FAIL: n_in=%zu n_out=%zu amp=%g differs from the oracle\n", n_in, n_out, (double) amp);
+        fprintf(stderr,
+                "FAIL: n_in=%zu n_out=%zu amp=%g differs from the oracle\n",
+                n_in,
+                n_out,
+                (double) amp);
     }
     free(raw);
     free(x);
@@ -79,7 +83,7 @@ int main(void) {
         fprintf(stderr, "FAIL: create cpu_xtensa: %s\n", geist_last_create_error());
         return GEIST_TEST_FAIL;
     }
-    int          fails    = 0, cases = 0;
+    int          fails = 0, cases = 0;
     const size_t n_ins[]  = {256, 512, 2560};
     const size_t n_outs[] = {1, 7, 64};
     const float  amps[]   = {1e-6f, 0.3f, 1.0f, 250.0f};

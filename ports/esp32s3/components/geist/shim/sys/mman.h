@@ -12,23 +12,15 @@
 #include <stddef.h>
 #include <sys/types.h>
 
-#define PROT_NONE       0
-#define PROT_READ       1
-#define PROT_WRITE      2
-#define MAP_SHARED      1
-#define MAP_PRIVATE     2
-#define MAP_ANONYMOUS   0x20
-#define MAP_ANON        MAP_ANONYMOUS
-#define MAP_FAILED      ((void *) -1)
-#define MADV_NORMAL     0
-#define MADV_RANDOM     1
-#define MADV_SEQUENTIAL 2
-#define MADV_WILLNEED   3
-#define MADV_DONTNEED   4
-#define MADV_HUGEPAGE   14
+/* Only what the library's sources use on this target. No MADV_*: the
+ * library advises a mapping only where the constant is defined. */
+#define PROT_READ     1
+#define PROT_WRITE    2
+#define MAP_PRIVATE   2
+#define MAP_ANONYMOUS 0x20
+#define MAP_FAILED    ((void *) -1)
 
 void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off);
 int   munmap(void *addr, size_t len);
-int   madvise(void *addr, size_t len, int advice);
 
 #endif /* GEIST_PORT_ESP32S3_SYS_MMAN_H */

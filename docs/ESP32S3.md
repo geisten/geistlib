@@ -8,29 +8,27 @@ was run on a board from what was only built.
 
 | Piece | Where | State |
 |---|---|---|
-| Backend `cpu_xtensa` | `src/backends/cpu_xtensa/` | `cpu_scalar`'s tables under its own name, except I2_S weights. Host test: `tests/test_backend_cpu_xtensa_unit.c` |
-| Dense F16, decoded once to FP32 | `linear_f16.c` | bound; matches `cpu_scalar` to rounding (order of additions) |
+| Backend `cpu_xtensa` | `src/backends/cpu_xtensa/` | `cpu_scalar`'s tables under its own name, except I2_S and dense F16 weights and `rmsnorm`. Host test: `tests/test_backend_cpu_xtensa_unit.c` |
+| Dense F16, copied once to int8 (W8A8) or FP32 | `linear_f16.c`, `pie_q8.S` | bound; int8 where n_in is a multiple of 32 (the logits move by the two roundings), else FP32, which matches `cpu_scalar` to rounding (order of additions) |
 | I2_S (BitNet b1.58) on int8 activations | `linear_i2s.c`, `pie_i2s.S` | bound; reads the weight as stored, no repack. Bit-identical to the W2A8 oracle of `cpu_x86` (`tests/test_cpu_xtensa_i2s_parity_unit.c`) |
-| PIE kernel for a repacked striped layout | `pie_tern.S`, `tern_dot.c` | built, exact against `sum(w * x)`; serves no dtype yet |
 | ESP-IDF component | `ports/esp32s3/components/geist/` | builds the library with ESP-IDF 5.5; sources and `-D` flags come from `make print-lib-sources` / `print-lib-defines` |
 | `<sys/mman.h>` | `ports/esp32s3/components/geist/shim/` | anonymous `mmap` from PSRAM; no file mapping |
-| Example | `ports/esp32s3/examples/decknet_check/` | backend, striped kernel and deck check, each with a verdict on the serial port |
+| Example | `ports/esp32s3/examples/decknet_check/` | backend and deck check, each with a verdict on the serial port |
 | Example | `ports/esp32s3/examples/bitnet_check/` | I2_S kernel, a synthetic BitNet model against host logits, tokens per second |
 
 ## Run on a board
 
 ESP32-S3-DevKitC-1 N16R8 (chip revision 0.2, 240 MHz, 8 MB octal PSRAM),
-ESP-IDF 5.5.6, one run of each example on 2026-11-27.
+ESP-IDF 5.5.6, one run of each example, 2026-11-27 and 28.
 
 `decknet_check`:
 
 | Check | Result |
 |---|---|
 | `geist_backend_create("auto")` | `cpu_xtensa` |
-| PIE ternary dot against `sum(w * x)`, 200 rows of 512 | exact; 1.40 ns per weight from internal RAM |
 | decknet on `tests/data/decknet_synth` (160 x 120, slots PQR) | largest deviation from `expected.txt` over 11 values: 1.19e-07 |
 | Time per deck check | 1210.7 ms (float kernels of `cpu_scalar`, one core) |
-| Smallest free internal heap | 150680 bytes |
+| Smallest free internal heap | 150624 bytes |
 
 `bitnet_check`, on the synthetic model its CMakeLists.txt generates (BitNet
 b1.58, 2 layers, d 256, ffn 768, 311 tokens, 1.7 M parameters, 573 kB;
@@ -47,9 +45,10 @@ weights are noise, so this says nothing about language):
 | Prefill of 5 tokens | 240.2 ms from flash (first touch), 30.7 ms from PSRAM |
 | Load | 220 ms from flash, 221 ms from PSRAM (the head is quantized at load) |
 
-Where the 11.6 ms go (24 decode steps, PSRAM, int8 KV): the backend's own
-profile (`cpu_xtensa_profile_report`), and what the arch layer's profile
-has beyond it.
+Where the time went one step earlier, before the DCache autoload (11.6 ms
+per token, the 85.9 tokens/s row below; 24 decode steps, PSRAM, int8 KV):
+the backend's own profile (`cpu_xtensa_profile_report`), and what the arch
+layer's profile has beyond it.
 
 | Part | ms per token |
 |---|---|
@@ -77,7 +76,7 @@ How the rate got here, same board, same model, PSRAM, 2026-11-27/28:
 | DCache autoload, size 3 | 93.8 |
 | PSRAM and flash at 120 MHz (`sdkconfig.psram120`, experimental) | 116.4 |
 
-The last row is three changes in one run; only the rmsnorm share is
+The 65.5 row is three changes in one run; only the rmsnorm share is
 separable (the final norm went from 0.26 to 0.04 ms). From flash the same
 run went from 23.2 to 43.6 tokens/s.
 
@@ -109,16 +108,18 @@ that unnecessary; it is not done.
 
 ## The ternary kernel
 
-64 weights per 16-byte block, two bits each, striped: byte j holds the codes
-of weights j, j+16, j+32 and j+48 (`internal.h`). PIE has no byte shuffle and
-no population count, so the kernel shifts, masks and feeds
-`ee.vmulas.s8.accx`; the caller subtracts `sum(x)`.
+PIE has no byte shuffle and no population count, so a dense four-per-byte
+packing cannot be spread into 16 lanes. A striped one can: the kernel
+shifts, masks and feeds `ee.vmulas.s8.accx`; the caller subtracts `sum(x)`.
 
-Measured on one ESP32-S3-DevKitC-1 N16R8 at 240 MHz, one run, in a separate
-bench firmware (2026-11-27), per weight: 1.4 to 2.1 ns from internal RAM
-against about 30 ns for the portable loop. A full pass over 4.7 M weights:
-24.6 ms from PSRAM, 79.7 ms from flash; the memory, not the arithmetic, sets
-that time.
+The first kernel was for a repacked layout (64 weights per 16-byte block,
+byte j holding the codes of weights j, j+16, j+32 and j+48). Measured on one
+ESP32-S3-DevKitC-1 N16R8 at 240 MHz, one run, in a separate bench firmware
+(2026-11-27), per weight: 1.4 to 2.1 ns from internal RAM against about
+30 ns for the portable loop. A full pass over 4.7 M weights: 24.6 ms from
+PSRAM, 79.7 ms from flash; the memory, not the arithmetic, sets that time.
+It served no dtype and is not in the tree: I2_S is striped as stored and
+runs through the same instructions.
 
 ## I2_S: the weight is read as stored
 
@@ -137,7 +138,7 @@ not). `bitnet_check` would notice: `cpu_scalar`'s logits differ from the
 expected ones by 0.013.
 
 TQ2_0 is not bound: its 66-byte blocks are not aligned, so it needs a repack
-into RAM (the striped layout above).
+into RAM, into a striped layout like the ones above.
 
 ## F16: decoded once
 
@@ -239,7 +240,7 @@ to six digits. It has no unit test of its own yet. Every other primitive is
 
 With `GEIST_PROFILE_FORWARD` set when the backend is created, the backend
 counts the time in its primitives and linear kernels;
-`cpu_xtensa_profile_report()` prints it.
+`cpu_xtensa_profile_report()` prints it and starts the counters again.
 
 ## Memory
 
@@ -260,8 +261,9 @@ from `malloc`. `bitnet_check` therefore lets `malloc` use the PSRAM
 - 120 MHz octal PSRAM is experimental in ESP-IDF 5.5 and can fail after a
   temperature drift of about 20 degrees C; it ran on one board at room
   temperature, not under heat or for long.
-- The int8 KV cache costs more here than FP32 at short contexts; FP32 is
-  the default now (see "KV cache"). Long contexts are unmeasured.
+- The FP32 KV cache is the default on the strength of short contexts (see
+  "KV cache"). Long contexts, where its four times the bytes start to
+  matter, are unmeasured.
 - A llama-architecture file with I2_S weights does not load on any backend:
   the loader's RoPE row permutation rejects the tensor's 4-byte tail.
 - Every `cpu_scalar` kernel is float. The chip has a single-precision FPU and

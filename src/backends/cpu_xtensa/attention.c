@@ -37,9 +37,9 @@ static void xt_attn_head(size_t       n_keys,
         outv[i] = 0.0f;
     }
     for (size_t b0 = 0; b0 < n_keys; b0 += ATTN_F32_BLOCK) {
-        const size_t n = n_keys - b0 < ATTN_F32_BLOCK ? n_keys - b0 : ATTN_F32_BLOCK;
+        const size_t n  = n_keys - b0 < ATTN_F32_BLOCK ? n_keys - b0 : ATTN_F32_BLOCK;
         const float *kb = k + b0 * kv_stride, *vb = v + b0 * kv_stride;
-        size_t       j  = 0;
+        size_t       j = 0;
         for (; j + 4 <= n; j += 4) {
             const float *k0 = kb + j * kv_stride, *k1 = k0 + kv_stride, *k2 = k1 + kv_stride,
                         *k3 = k2 + kv_stride;
@@ -85,7 +85,7 @@ static void xt_attn_head(size_t       n_keys,
         for (j = 0; j + 4 <= n; j += 4) {
             const float *v0 = vb + j * kv_stride, *v1 = v0 + kv_stride, *v2 = v1 + kv_stride,
                         *v3 = v2 + kv_stride;
-            const float  s0 = scores[j], s1 = scores[j + 1], s2 = scores[j + 2], s3 = scores[j + 3];
+            const float s0 = scores[j], s1 = scores[j + 1], s2 = scores[j + 2], s3 = scores[j + 3];
             for (size_t i = 0; i < head_dim; i++) {
                 float o = outv[i];
                 o += s0 * v0[i];
@@ -130,9 +130,11 @@ void cpu_xtensa_attention_f32(size_t       n_q,
         const size_t kv_h = h / group;
         for (size_t t = 0; t < n_q; t++) {
             const size_t q_pos = q_offset + t;
-            const size_t s_lo  = sliding_window > 0 && q_pos + 1 > sliding_window ? q_pos + 1 - sliding_window : 0;
+            const size_t s_lo  = sliding_window > 0 && q_pos + 1 > sliding_window
+                                         ? q_pos + 1 - sliding_window
+                                         : 0;
             const size_t s_hi  = q_pos < n_kv ? q_pos : n_kv - 1; /* inclusive */
-            const size_t base = (t * n_q_heads + h) * head_dim;
+            const size_t base  = (t * n_q_heads + h) * head_dim;
             xt_attn_head(s_hi + 1 - s_lo,
                          stride,
                          head_dim,

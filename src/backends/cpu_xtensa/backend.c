@@ -4,16 +4,17 @@
  *
  * Layer: BACKEND.
  *
- * First step of the port (docs/ESP32S3.md): cpu_scalar's tables under a
- * name of its own, so the chip has a backend to grow kernels in, in the
- * way cpu_x86 started from cpu_scalar (#441). It computes exactly what
- * cpu_scalar computes, with one exception: an I2_S weight (BitNet b1.58)
- * runs on int8 activations through a PIE kernel that reads the weight as
- * stored (linear_i2s.c, pie_i2s.S). The kernel for a repacked striped layout
- * (tern_dot.c, pie_tern.S) is built and measured but serves no dtype yet.
+ * cpu_scalar's tables under a name of its own (docs/ESP32S3.md), in the way
+ * cpu_x86 started from cpu_scalar (#441), with four kernels of its own: an
+ * I2_S weight (BitNet b1.58) runs on int8 activations through a PIE kernel
+ * that reads the weight as stored (linear_i2s.c, pie_i2s.S), a dense F16
+ * weight is copied once to int8 or FP32 (linear_f16.c, pie_q8.S), rmsnorm
+ * sums in float (elementwise.c), and attention over an FP32 KV cache runs
+ * four keys at a time (attention.c).
  *
- * It is portable C apart from pie_tern.S, so it builds and runs on every
- * host; that is how its tables are checked before a board is involved.
+ * It is portable C apart from the pie_*.S kernels, which only the firmware
+ * build assembles and which have a C twin each, so it builds and runs on
+ * every host; that is how its tables are checked before a board is involved.
  */
 #define GEIST_INTERNAL_BACKEND_LAYER
 
@@ -26,64 +27,44 @@
 #include <geist_weight.h>
 #include "backend_tables.h"
 
-#include "heap.h"
+#include "clock.h"
 #include "host_ops.h"
 #include "quant.h"
-
-#include <stddef.h>
 
 /* Borrowed from cpu_scalar (exported there; mk/backend-cpu_xtensa.mk
  * compiles its units into a build without BACKENDS=cpu_scalar too). */
 extern const struct geist_backend_fused cpu_scalar_fused;
 
-/* ---------- Lifecycle ---------- */
+/* ---------- Lifecycle: the backend has no state ---------- */
 
 [[nodiscard]] static enum geist_status cpu_xtensa_create(struct geist_backend            *be,
                                                          const struct geist_backend_opts *opts) {
+    (void) be;
     (void) opts;
-
-    struct cpu_xtensa_state *st =
-            geist_backend_alloc(be, sizeof(*st), alignof(struct cpu_xtensa_state));
-    if (st == nullptr) {
-        geist_backend_set_error(
-                be, GEIST_E_OOM, "cpu_xtensa: failed to allocate %zu-byte state", sizeof(*st));
-        return GEIST_E_OOM;
-    }
     cpu_xtensa_profile_init();
-    *st       = (struct cpu_xtensa_state) {0};
-    be->state = st;
     return GEIST_OK;
 }
 
 static void cpu_xtensa_destroy(struct geist_backend *be) {
-    if (be == nullptr || be->state == nullptr) {
-        return;
-    }
-    geist_backend_free(be, be->state);
-    be->state = nullptr;
+    (void) be;
 }
 
 /* ---------- Weights ---------- */
 
 /* cpu_scalar's mapping first: it validates the weight and binds every
- * dtype, including the optional kernels. A dense F16 weight is decoded once
- * to FP32 (linear_f16.c). I2_S gets the W2A8 kernels
- * where its shape and address fit them; cpu_scalar's pair, triple and row-range
- * kernels would mix W2A32 rows into a W2A8 weight, so they are dropped. */
+ * dtype (and, for a borrower, no pair, triple or row-range kernel). Then
+ * the kernels of this backend replace cpu_scalar's where they fit: W2A8 for
+ * I2_S (linear_i2s.c), an int8 or FP32 copy for dense F16 (linear_f16.c). */
 [[nodiscard]] static enum geist_status cpu_xtensa_resolve_weight(struct geist_backend *be,
                                                                  struct geist_weight  *w) {
     const enum geist_status st = cpu_scalar_resolve_weight(be, w);
     if (st != GEIST_OK) {
         return st;
     }
-    if (w->dtype == (uint16_t) GEIST_DTYPE_I2_S && cpu_xtensa_linear_i2s_bind(w)) {
-        w->linear_pair_m1   = nullptr;
-        w->linear_pair_mN   = nullptr;
-        w->linear_triple_m1 = nullptr;
-        w->linear_m1_rows   = nullptr;
-    }
-    if (w->dtype == (uint16_t) GEIST_DTYPE_F16) {
-        (void) cpu_xtensa_linear_f16_bind(w); /* false keeps cpu_scalar's kernel */
+    if (w->dtype == (uint16_t) GEIST_DTYPE_I2_S) {
+        cpu_xtensa_linear_i2s_bind(w);
+    } else if (w->dtype == (uint16_t) GEIST_DTYPE_F16) {
+        cpu_xtensa_linear_f16_bind(w);
     }
     return GEIST_OK;
 }
@@ -104,15 +85,15 @@ static const struct geist_backend_vtbl cpu_xtensa_vtbl =
 
 /* ---------- Primitives, counted when the profile is on ---------- */
 
-#define XT_TIMED(slot, call)                                  \
-    do {                                                      \
-        if (!cpu_xtensa_profile_on) {                         \
-            return (call);                                    \
-        }                                                     \
-        const uint64_t          xt_t0 = cpu_xtensa_profile_now(); \
-        const enum geist_status xt_st = (call);               \
-        cpu_xtensa_profile_add((slot), xt_t0);                \
-        return xt_st;                                         \
+#define XT_TIMED(slot, call)                                    \
+    do {                                                        \
+        if (!cpu_xtensa_profile_on) {                           \
+            return (call);                                      \
+        }                                                       \
+        const uint64_t          xt_t0 = geist_now_ns();         \
+        const enum geist_status xt_st = (call);                 \
+        cpu_xtensa_profile_add((slot), geist_now_ns() - xt_t0); \
+        return xt_st;                                           \
     } while (0)
 
 [[nodiscard]] static enum geist_status xt_rmsnorm(struct geist_backend      *be,
@@ -161,17 +142,26 @@ xt_relu_squared(struct geist_backend *be, const struct geist_tensor *x, struct g
         XT_TIMED(CPU_XTENSA_PROF_ATTENTION,
                  cpu_scalar_attention(be, q, k, v, q_offset, sliding_window, out));
     }
-    const bool     prof = cpu_xtensa_profile_on;
-    const uint64_t t0   = prof ? cpu_xtensa_profile_now() : 0;
-    cpu_xtensa_attention_f32(a.n_q, a.n_kv, q_offset, a.n_q_heads, a.n_kv_heads, a.head_dim,
-                             sliding_window, a.q, (const float *) a.k, (const float *) a.v, a.out);
-    if (prof) {
-        cpu_xtensa_profile_add(CPU_XTENSA_PROF_ATTENTION, t0);
+    const uint64_t t0 = cpu_xtensa_profile_on ? geist_now_ns() : 0;
+    cpu_xtensa_attention_f32(a.n_q,
+                             a.n_kv,
+                             q_offset,
+                             a.n_q_heads,
+                             a.n_kv_heads,
+                             a.head_dim,
+                             sliding_window,
+                             a.q,
+                             (const float *) a.k,
+                             (const float *) a.v,
+                             a.out);
+    if (cpu_xtensa_profile_on) {
+        cpu_xtensa_profile_add(CPU_XTENSA_PROF_ATTENTION, geist_now_ns() - t0);
     }
     return GEIST_OK;
 }
 
-/* cpu_scalar's primitives, except rmsnorm (elementwise.c). */
+/* cpu_scalar's primitives, except rmsnorm (elementwise.c) and attention over
+ * an FP32 KV cache (attention.c). */
 static const struct geist_backend_primitives cpu_xtensa_prims =
         GEIST_BACKEND_PRIMS(xt_rmsnorm,
                             xt_add,
@@ -190,9 +180,9 @@ const struct geist_backend_descriptor geist_backend_cpu_xtensa =
                                  cpu_xtensa_prims,
                                  .fused = &cpu_scalar_fused,
                                  .caps  = {
-                                         .max_m             = GEIST_QUANT_M_CAP,
-                                         .dn_subchunk       = true,
-                                         .kv_f16_attention  = true,
+                                         .max_m            = GEIST_QUANT_M_CAP,
+                                         .dn_subchunk      = true,
+                                         .kv_f16_attention = true,
                                          /* FP32: faster than the int8 cache on the chip at
                                           * the contexts measured (docs/ESP32S3.md, "KV
                                           * cache"); four times its bytes. */

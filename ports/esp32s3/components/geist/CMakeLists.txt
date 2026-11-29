@@ -10,8 +10,7 @@ get_filename_component(GEIST_ROOT "${CMAKE_CURRENT_LIST_DIR}/../../../.." ABSOLU
 set(GEIST_MAKE_ARGS -s -C "${GEIST_ROOT}" TARGET=linux OPENMP=0 BACKENDS=cpu_xtensa
                     GEMM_PROVIDER=native TOWERS=0 DECKNET=1)
 
-set(geist_srcs "shim/mman_shim.c" "${GEIST_ROOT}/src/backends/cpu_xtensa/pie_tern.S"
-               "${GEIST_ROOT}/src/backends/cpu_xtensa/pie_i2s.S"
+set(geist_srcs "shim/mman_shim.c" "${GEIST_ROOT}/src/backends/cpu_xtensa/pie_i2s.S"
                "${GEIST_ROOT}/src/backends/cpu_xtensa/pie_q8.S")
 set(geist_defs "")
 if(NOT CMAKE_BUILD_EARLY_EXPANSION)
@@ -40,9 +39,7 @@ idf_component_register(
                       "${GEIST_ROOT}/src/backends/common" "${GEIST_ROOT}/src/formats/gguf"
                       "${GEIST_ROOT}/src/formats/ptqtp" "${GEIST_ROOT}/src/io"
                       "${GEIST_ROOT}/src/engine" "${GEIST_ROOT}/src/sampling"
-                      "${GEIST_ROOT}/src/archs/audio_conformer"
-                      "${GEIST_ROOT}/src/archs/vision_siglip" "${GEIST_ROOT}/third_party/stb"
-    PRIV_REQUIRES esp_mm heap)
+    PRIV_REQUIRES heap)
 
 # gnu23, not c23: newlib hides the POSIX declarations the library uses behind
 # the GNU dialect. The warnings are the Makefile's business, not the port's

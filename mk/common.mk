@@ -436,19 +436,17 @@ X86_KERNEL_TESTS := tests/test_w4a8_kernel_unit.c tests/test_q4k_to_w4a8_unit.c 
                     tests/test_q6k_gemv_unit.c \
                     tests/test_i2s_gemv_unit.c \
                     tests/test_q8w_gemv_unit.c \
-                    tests/test_f32q_unit.c
+                    tests/test_f32q_unit.c \
+                    tests/test_cpu_xtensa_i2s_parity_unit.c
 ifeq ($(filter cpu_x86,$(BACKENDS)),)
     TEST_SOURCES := $(filter-out $(X86_KERNEL_TESTS),$(TEST_SOURCES))
 endif
 
 # The cpu_xtensa tests link that backend's kernels directly; the parity test
-# also links the W2A8 oracle of cpu_x86.
+# also links the W2A8 oracle of cpu_x86 and is in X86_KERNEL_TESTS as well.
 XTENSA_KERNEL_TESTS := tests/test_backend_cpu_xtensa_unit.c tests/test_cpu_xtensa_i2s_parity_unit.c
 ifeq ($(filter cpu_xtensa,$(BACKENDS)),)
     TEST_SOURCES := $(filter-out $(XTENSA_KERNEL_TESTS),$(TEST_SOURCES))
-endif
-ifeq ($(filter cpu_x86,$(BACKENDS)),)
-    TEST_SOURCES := $(filter-out tests/test_cpu_xtensa_i2s_parity_unit.c,$(TEST_SOURCES))
 endif
 
 # The decknet tests link geist_decknet_*, which only a DECKNET=1 library has.
