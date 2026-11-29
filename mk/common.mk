@@ -481,9 +481,14 @@ LIB_OBJS := $(patsubst %.c,$(BUILD_DIR)/%.o,$(LIB_SOURCES)) $(STB_OBJ)
 # ESP-IDF): the sources and the -D flags of this configuration, one per line.
 # The per-unit defines of arch_family.o and arch_registry.o are included; a
 # unit that does not read them ignores them.
-.PHONY: print-lib-sources print-lib-defines
+.PHONY: print-lib-sources print-lib-defines print-lib-fp-strict-sources
 print-lib-sources:
 	@printf '%s\n' $(LIB_SOURCES)
+# The units of this configuration whose floats follow a reference operation
+# by operation (the two `-ffp-contract=off` rules below): a compiler that
+# contracts a * b + c by default needs the flag for them.
+print-lib-fp-strict-sources:
+	@printf '%s\n' $(filter $(DECKNET_SOURCES) src/sampling/sampler_penalties.c,$(LIB_SOURCES))
 print-lib-defines:
 	@printf '%s\n' $(filter -D%,$(CFLAGS)) $(FAMILY_DEFINES) -DGEIST_TOWERS=$(TOWERS)
 BIN_OBJS := $(patsubst %.c,$(BUILD_DIR)/%.o,$(BIN_SOURCES))

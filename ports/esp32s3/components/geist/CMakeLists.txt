@@ -46,5 +46,19 @@ idf_component_register(
 # (newlib's int32_t is long, which trips -Wformat on every %d of a token).
 target_compile_options(${COMPONENT_LIB} PRIVATE -std=gnu23 ${geist_defs} -fno-strict-aliasing
                        -w)
+# gcc contracts a * b + c into the FPU's madd.s in the GNU dialect. The units
+# the Makefile compiles with -ffp-contract=off keep that here.
+if(NOT CMAKE_BUILD_EARLY_EXPANSION)
+    execute_process(COMMAND make ${GEIST_MAKE_ARGS} print-lib-fp-strict-sources
+                    OUTPUT_VARIABLE geist_strict_out RESULT_VARIABLE geist_rc)
+    if(NOT geist_rc EQUAL 0)
+        message(FATAL_ERROR "geist: `make print-lib-fp-strict-sources` failed in ${GEIST_ROOT}")
+    endif()
+    string(REGEX MATCHALL "[^\n\r ]+" geist_strict_list "${geist_strict_out}")
+    foreach(s IN LISTS geist_strict_list)
+        set_source_files_properties("${GEIST_ROOT}/${s}" PROPERTIES COMPILE_OPTIONS
+                                    "-ffp-contract=off")
+    endforeach()
+endif()
 # A C23 header: whoever includes <geist.h> needs the dialect too.
 target_compile_options(${COMPONENT_LIB} INTERFACE -std=gnu23)

@@ -11,8 +11,8 @@ was run on a board from what was only built.
 | Backend `cpu_xtensa` | `src/backends/cpu_xtensa/` | `cpu_scalar`'s tables under its own name, except I2_S and dense F16 weights, `rmsnorm` and attention over an FP32 KV cache. Host test: `tests/test_backend_cpu_xtensa_unit.c` |
 | Dense F16, copied once to int8 (W8A8) or FP32 | `linear_f16.c`, `pie_q8.S` | bound; int8 where n_in is a multiple of 32 (the logits move by the two roundings), else FP32, which matches `cpu_scalar` to rounding (order of additions) |
 | I2_S (BitNet b1.58) on int8 activations | `linear_i2s.c`, `pie_i2s.S` | bound; reads the weight as stored, no repack. Bit-identical to the W2A8 oracle of `cpu_x86` (`tests/test_cpu_xtensa_i2s_parity_unit.c`) |
-| ESP-IDF component | `ports/esp32s3/components/geist/` | builds the library with ESP-IDF 5.5; sources and `-D` flags come from `make print-lib-sources` / `print-lib-defines` |
-| `<sys/mman.h>` | `ports/esp32s3/components/geist/shim/` | anonymous `mmap` from PSRAM; no file mapping |
+| ESP-IDF component | `ports/esp32s3/components/geist/` | builds the library with ESP-IDF 5.5; sources and `-D` flags come from `make print-lib-sources` / `print-lib-defines`; the units `make print-lib-fp-strict-sources` names (decknet, the sampler's penalties) keep `-ffp-contract=off`, the rest uses the FPU's fused multiply-add |
+| `<sys/mman.h>` | `ports/esp32s3/components/geist/shim/` | anonymous `mmap` from PSRAM, page-aligned as `safe_free` expects; no file mapping |
 | Example | `ports/esp32s3/examples/decknet_check/` | backend and deck check, each with a verdict on the serial port |
 | Example | `ports/esp32s3/examples/bitnet_check/` | I2_S kernel, a synthetic BitNet model against host logits, tokens per second |
 
