@@ -9,11 +9,11 @@
    "what": "__attribute__"
   },
   "__builtin": {
-   "max": 90,
+   "max": 93,
    "what": "__builtin_* calls and names"
   },
   "define_function": {
-   "max": 98,
+   "max": 99,
    "what": "function-like #define"
   },
   "define_object": {
@@ -49,7 +49,7 @@
    "what": "(void **) casts, as in safe_free((void **) &p)"
   },
   "void_ptr": {
-   "max": 1326,
+   "max": 1329,
    "what": "void * (one per `void` followed by `*`)"
   },
   "void_ptr_cast": {

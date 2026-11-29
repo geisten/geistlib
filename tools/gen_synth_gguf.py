@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """gen_synth_gguf.py — hermetic synthetic GGUF for perf baselines.
 
-Writes a structurally valid `general.architecture = llama` GGUF with random
-quantized weights of a chosen geometry, so the decode/prefill hot path can be
+Writes a structurally valid `general.architecture = llama` GGUF (or, with
+--arch, a BitNet b1.58 one) with random quantized weights of a chosen geometry, so the decode/prefill hot path can be
 timed without a model download (the reference GGUFs are 0.4-3.1 GB, and a
 container or CI runner whose egress policy blocks huggingface.co cannot fetch
 them at all). The preset bonsai2-27b-pq2_0 writes a `qwen35` file instead:
@@ -59,7 +59,10 @@ QTYPES = {
     "bf16": (30, 1, 2, ()),
     "pq2_0": (142, 128, 34, (0,)),  # PrismML's ternary format, d first
     "tq2_0": (35, 256, 66, (64,)),  # ternary BitNet, d at the tail
+    "i2_s": (36, 256, 64, ()),  # BitNet b1.58 official: no block scale, see TENSOR_TAIL
 }
+# Bytes after a tensor's blocks: I2_S keeps one f32 scale per tensor there.
+TENSOR_TAIL = {"i2_s": struct.pack("<f", 0.02)}
 SCALES = (0.004, 0.002)  # d, then dmin where a format has one
 
 PRESETS = {
@@ -123,13 +126,17 @@ def tensor_bytes(rng: random.Random, qt: str, n_elems: int, fill: float | None):
     while left:
         n_blocks = min(left, CHUNK_BLOCKS)
         raw = rng.randbytes(n_blocks * block_bytes)
-        buf = bytearray(raw.translate(PQ2_0_TABLE) if qt == "pq2_0" else raw)
+        # The table maps a byte to one whose four codes are 0..2; the two
+        # formats order the fields differently, which random codes do not see.
+        buf = bytearray(raw.translate(PQ2_0_TABLE) if qt in ("pq2_0", "i2_s") else raw)
         for off, value in zip(scale_offs, SCALES):
             lo, hi = struct.pack("<e", value)
             buf[off::block_bytes] = bytes([lo]) * n_blocks
             buf[off + 1::block_bytes] = bytes([hi]) * n_blocks
         yield bytes(buf)
         left -= n_blocks
+    if qt in TENSOR_TAIL:
+        yield TENSOR_TAIL[qt]
 
 
 def build(cfg: dict, seed: int, spm: bool) -> tuple[list[bytes], list[tuple]]:
@@ -139,6 +146,7 @@ def build(cfg: dict, seed: int, spm: bool) -> tuple[list[bytes], list[tuple]]:
         raise SystemExit(f"d_model {d} is not a multiple of heads {n_heads}")
     hd = d // n_heads
     wt, et = cfg["wtype"], cfg["embd_type"]
+    arch = cfg.get("arch") or "llama"
     tok_meta: list[bytes] = []
     vocab = cfg["vocab"]
     if spm:
@@ -164,20 +172,23 @@ def build(cfg: dict, seed: int, spm: bool) -> tuple[list[bytes], list[tuple]]:
                     (p + "ffn_gate.weight", (d, ffn), wt, None),
                     (p + "ffn_up.weight", (d, ffn), wt, None),
                     (p + "ffn_down.weight", (ffn, d), wt, None)]
+        if arch == "bitnet-b1.58":  # BitNet's extra norm before each quantized output projection
+            tensors += [(p + "attn_sub_norm.weight", (d,), "f32", 1.0),
+                        (p + "ffn_sub_norm.weight", (ffn,), "f32", 1.0)]
 
-    meta = [kv_str("general.architecture", "llama"),
-            kv_str("general.name", f"synthetic-llama-{n_layers}x{d}-{wt}-seed{seed}"),
+    meta = [kv_str("general.architecture", arch),
+            kv_str("general.name", f"synthetic-{arch}-{n_layers}x{d}-{wt}-seed{seed}"),
             kv_u32("general.alignment", ALIGN),
-            kv_u32("llama.block_count", n_layers),
-            kv_u32("llama.embedding_length", d),
-            kv_u32("llama.feed_forward_length", ffn),
-            kv_u32("llama.attention.head_count", n_heads),
-            kv_u32("llama.attention.head_count_kv", n_kv),
-            kv_u32("llama.vocab_size", vocab),
-            kv_u32("llama.context_length", 8192),
-            kv_u32("llama.rope.dimension_count", hd),
-            kv_f32("llama.rope.freq_base", 10000.0),
-            kv_f32("llama.attention.layer_norm_rms_epsilon", 1e-5)] + tok_meta
+            kv_u32(arch + ".block_count", n_layers),
+            kv_u32(arch + ".embedding_length", d),
+            kv_u32(arch + ".feed_forward_length", ffn),
+            kv_u32(arch + ".attention.head_count", n_heads),
+            kv_u32(arch + ".attention.head_count_kv", n_kv),
+            kv_u32(arch + ".vocab_size", vocab),
+            kv_u32(arch + ".context_length", 8192),
+            kv_u32(arch + ".rope.dimension_count", hd),
+            kv_f32(arch + ".rope.freq_base", 10000.0),
+            kv_f32(arch + ".attention.layer_norm_rms_epsilon", 1e-5)] + tok_meta
     return meta, tensors
 
 
@@ -276,7 +287,7 @@ def write_gguf(path: str, meta: list[bytes], tensors: list[tuple], seed: int) ->
         for x in dims:
             n *= x
         type_id, block_elems, block_bytes, _ = QTYPES[qt]
-        nbytes = n // block_elems * block_bytes
+        nbytes = n // block_elems * block_bytes + len(TENSOR_TAIL.get(qt, b""))
         infos.append(tensor_info(name, dims, type_id, offset))
         sizes.append((n, nbytes))
         offset += aligned(nbytes)
@@ -306,6 +317,8 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--vocab", type=int)
     ap.add_argument("--wtype", choices=sorted(QTYPES))
     ap.add_argument("--embd-type", choices=sorted(QTYPES))
+    ap.add_argument("--arch", choices=("llama", "bitnet-b1.58"),
+                    help="llama (default), or BitNet b1.58 with its sub-norms; use with --wtype i2_s")
     ap.add_argument("--seed", type=int, default=1234)
     ap.add_argument("--spm-tokenizer", action="store_true",
                     help="embed a tiny SentencePiece tokenizer (vocab = its size)")
@@ -325,7 +338,7 @@ def main(argv: list[str]) -> int:
         print(f"wrote {a.out}: {len(tensors)} tensors, {total / 1e6:.1f} M params, "
               f"qwen35 layers={cfg['layers']} d={cfg['d_model']} w={cfg['wtype']}")
         return 0
-    for k in ("layers", "d_model", "heads", "kv_heads", "ffn", "vocab", "wtype", "embd_type"):
+    for k in ("layers", "d_model", "heads", "kv_heads", "ffn", "vocab", "wtype", "embd_type", "arch"):
         v = getattr(a, k)
         if v is not None:
             cfg[k] = v

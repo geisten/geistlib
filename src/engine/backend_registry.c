@@ -31,6 +31,10 @@ extern const struct geist_backend_descriptor geist_backend_cpu_neon;
 extern const struct geist_backend_descriptor geist_backend_cpu_x86;
 #endif
 
+#if defined(GEIST_BACKEND_CPU_XTENSA) && GEIST_BACKEND_CPU_XTENSA
+extern const struct geist_backend_descriptor geist_backend_cpu_xtensa;
+#endif
+
 #if defined(GEIST_BACKEND_CPU_SCALAR) && GEIST_BACKEND_CPU_SCALAR
 extern const struct geist_backend_descriptor geist_backend_cpu_scalar;
 #endif
@@ -50,6 +54,11 @@ const struct geist_backend_descriptor *const geist_backend_registry[] = {
 #endif
 #if defined(GEIST_BACKEND_CPU_SCALAR) && GEIST_BACKEND_CPU_SCALAR
         &geist_backend_cpu_scalar,
+#endif
+/* After cpu_scalar: a host builds cpu_xtensa to test it, and "auto" keeps
+ * picking cpu_scalar there. The ESP32-S3 port builds cpu_xtensa alone. */
+#if defined(GEIST_BACKEND_CPU_XTENSA) && GEIST_BACKEND_CPU_XTENSA
+        &geist_backend_cpu_xtensa,
 #endif
 #if defined(GEIST_BACKEND_METAL) && GEIST_BACKEND_METAL
         &geist_backend_metal,

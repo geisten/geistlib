@@ -39,6 +39,13 @@ bool transformer_profile_enabled(struct transformer_forward_profile *profile);
 uint64_t
 transformer_profile_add(struct transformer_forward_profile *profile, size_t stage, uint64_t t0);
 
+/* Prints every registered profile that has time in it to stderr, the report
+ * a profiled process prints at exit; with `reset` the counters start from
+ * zero afterwards. For a target whose program never exits (firmware), and
+ * for a report that covers one phase of a run. Does nothing while profiling
+ * is off. */
+void transformer_profile_report(bool reset);
+
 /* A file-scope profile `var` with its counters and the names of its `n`
  * stages: TRANSFORMER_PROFILE_DEFINE(g_x, "title", X_COUNT, "a", "b"); */
 #define TRANSFORMER_PROFILE_DEFINE(var, title_, n, ...)                       \

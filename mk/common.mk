@@ -436,9 +436,17 @@ X86_KERNEL_TESTS := tests/test_w4a8_kernel_unit.c tests/test_q4k_to_w4a8_unit.c 
                     tests/test_q6k_gemv_unit.c \
                     tests/test_i2s_gemv_unit.c \
                     tests/test_q8w_gemv_unit.c \
-                    tests/test_f32q_unit.c
+                    tests/test_f32q_unit.c \
+                    tests/test_cpu_xtensa_i2s_parity_unit.c
 ifeq ($(filter cpu_x86,$(BACKENDS)),)
     TEST_SOURCES := $(filter-out $(X86_KERNEL_TESTS),$(TEST_SOURCES))
+endif
+
+# The cpu_xtensa tests link that backend's kernels directly; the parity test
+# also links the W2A8 oracle of cpu_x86 and is in X86_KERNEL_TESTS as well.
+XTENSA_KERNEL_TESTS := tests/test_backend_cpu_xtensa_unit.c tests/test_cpu_xtensa_i2s_parity_unit.c
+ifeq ($(filter cpu_xtensa,$(BACKENDS)),)
+    TEST_SOURCES := $(filter-out $(XTENSA_KERNEL_TESTS),$(TEST_SOURCES))
 endif
 
 # The decknet tests link geist_decknet_*, which only a DECKNET=1 library has.
@@ -468,6 +476,21 @@ $(BUILD_DIR)/tests/fuzz_%.o: CFLAGS += -DGEIST_FUZZ_STANDALONE
 # ---- Derived paths -------------------------------------------------------
 
 LIB_OBJS := $(patsubst %.c,$(BUILD_DIR)/%.o,$(LIB_SOURCES)) $(STB_OBJ)
+
+# For build systems that compile the library themselves (ports/esp32s3 under
+# ESP-IDF): the sources and the -D flags of this configuration, one per line.
+# The per-unit defines of arch_family.o and arch_registry.o are included; a
+# unit that does not read them ignores them.
+.PHONY: print-lib-sources print-lib-defines print-lib-fp-strict-sources
+print-lib-sources:
+	@printf '%s\n' $(LIB_SOURCES)
+# The units of this configuration whose floats follow a reference operation
+# by operation (the two `-ffp-contract=off` rules below): a compiler that
+# contracts a * b + c by default needs the flag for them.
+print-lib-fp-strict-sources:
+	@printf '%s\n' $(filter $(DECKNET_SOURCES) src/sampling/sampler_penalties.c,$(LIB_SOURCES))
+print-lib-defines:
+	@printf '%s\n' $(filter -D%,$(CFLAGS)) $(FAMILY_DEFINES) -DGEIST_TOWERS=$(TOWERS)
 BIN_OBJS := $(patsubst %.c,$(BUILD_DIR)/%.o,$(BIN_SOURCES))
 
 LIB_FILE := $(LIB_DIR)/libgeist.a

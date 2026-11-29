@@ -85,6 +85,7 @@ GitHub mirror, pull requests run both tiers on GitHub's runners.
 | **Linux x86_64** (cpu_x86 AVX-512/VNNI, glibc) | ✅ | ✅ | ✅³ | ✅ | ✅² | `build-test-x86_64`, `build-test-musl-x86_64`, `asan-x86_64` |
 | **Linux x86_64** (cpu_scalar, no SIMD) | ✅ | ✅ | — | — | — | `build-test-x86_64-scalar-clang` |
 | **Linux x86_64** (cpu_x86, clang) | ✅ | ✅ | — | — | — | `build-test-x86_64-scalar-clang`⁵ |
+| **Linux x86_64** (cpu_xtensa on a host) | ✅ | ✅⁶ | — | — | — | `build-test-x86_64-scalar-clang` |
 
 Every environment in [`release.yml`](../.gitea/workflows/release.yml)
 (macos-arm64, linux-arm64, linux-x86_64) has build **and** test coverage. On
@@ -122,6 +123,11 @@ private — nightly on `main`, and on demand for a branch or a reviewed PR
    gcc. clang outlines OpenMP `parallel for` bodies into functions that do not
    inherit a kernel's `target` attribute, which can abort instruction
    selection (#415); this leg builds and runs the model-free unit suite.
+6. **cpu_xtensa.** The ESP32-S3 backend is portable C apart from its PIE
+   kernels, which only the firmware build assembles. The leg builds
+   `BACKENDS="cpu_xtensa cpu_x86 cpu_scalar"` and runs the backend's two
+   tests: its tables, and its I2_S integers against cpu_x86's W2A8 kernel.
+   The chip itself is checked by hand ([ESP32S3.md](ESP32S3.md)).
 
 ### AVX-512 is exercised *opportunistically*, not guaranteed
 

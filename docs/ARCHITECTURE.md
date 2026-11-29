@@ -24,6 +24,7 @@ src/backends/            compute: the kernels that actually run the ops
       cpu_neon/            Apple Silicon + ARM64, OpenMP-parallel
       cpu_scalar/          portable reference (correctness oracle)
       cpu_x86/             x86-64-v3 + runtime AVX-512/VNNI dispatch (default on x86)
+      cpu_xtensa/          Xtensa LX7 of the ESP32-S3 (experimental; ports/esp32s3, docs/ESP32S3.md)
       metal/               Apple GPU (experimental, built on Apple Silicon; dlopen'd Metal.framework)
       vulkan/              Linux/NVIDIA GPU (opt-in, experimental; dlopen'd libvulkan)
 src/sampling/            token sampling on host logits (greedy, top-k/top-p,
@@ -79,6 +80,7 @@ shrinks.
 | backend_common | `src/backends/common/` | base, public, quant | the shared compute library: GEMM facade, gemma4 kernels, KIVI, host buffers |
 | cpu_neon | `src/backends/cpu_neon/` | base, public, quant, backend_common | backend: Apple Silicon and ARM64 |
 | cpu_scalar | `src/backends/cpu_scalar/` | base, public, quant, backend_common | backend: the portable reference |
+| cpu_xtensa | `src/backends/cpu_xtensa/` | base, public, quant, backend_common, cpu_scalar | backend: Xtensa LX7 of the ESP32-S3; cpu_scalar's tables under its own name, plus a PIE kernel for I2_S weights (docs/ESP32S3.md) |
 | cpu_x86 | `src/backends/cpu_x86/` | base, public, quant, backend_common, cpu_scalar | backend: x86-64-v3 with AVX-512/VNNI dispatch; falls back to cpu_scalar, the portable reference, for the fused table, the resolver and the kernels it has none of its own for (#441) |
 | metal | `src/backends/metal/` | base, public, quant, backend_common | backend: Apple GPU |
 | vulkan | `src/backends/vulkan/` | base, public, quant, backend_common | backend: Vulkan GPU |
@@ -93,7 +95,7 @@ Composition point `src/engine/arch_registry.c` may also use transformer, audio_c
 
 Composition point `src/engine/decknet.c` may also use decknet, metal, vulkan.
 
-Composition point `src/engine/backend_registry.c` may also use cpu_neon, cpu_scalar, cpu_x86, metal, vulkan.
+Composition point `src/engine/backend_registry.c` may also use cpu_neon, cpu_scalar, cpu_x86, cpu_xtensa, metal, vulkan.
 <!-- layers:end -->
 
 In words:
@@ -461,6 +463,7 @@ Per directory, the file to open first:
 | `src/backends/cpu_neon/` | `weight_resolve.c` | load-time kernel binding, NEON kernels |
 | `src/backends/cpu_x86/` | `backend.c` | AVX-512/VNNI kernels, runtime dispatch |
 | `src/backends/cpu_scalar/` | `backend.c` | the portable correctness oracle (except ternary — see below) |
+| `src/backends/cpu_xtensa/` | `backend.c` | ESP32-S3: cpu_scalar's tables, plus a PIE kernel for I2_S on int8 activations |
 | `src/backends/metal/` | `ops.c` | Apple-GPU path (shaders in `metal_shaders.h`) |
 | `src/backends/vulkan/` | `ops.c` | Linux/NVIDIA-GPU path (SPIR-V in `shaders/`) |
 | `src/formats/gguf/` | `common.c` | per-quant decode (one file per format) |

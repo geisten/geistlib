@@ -13,6 +13,10 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+#if defined(ESP_PLATFORM)
+#include "esp_heap_caps.h"
+#endif
+
 /* See heap_alloc_count(). Relaxed: readers want a count, not ordering. */
 static _Atomic uint64_t g_heap_allocs;
 
@@ -123,6 +127,24 @@ void *heap_alloc_aligned(const size_t size, size_t alignment) {
     }
 #endif
     return p;
+}
+
+void *heap_alloc_hot_aligned(const size_t size, const size_t alignment) {
+#if defined(ESP_PLATFORM)
+    /* Internal RAM first: PSRAM goes through the data cache and is several
+     * times slower to read (docs/ESP32S3.md). free() releases either. The
+     * test hooks do not reach this branch; no test runs on the chip. */
+    const size_t al =
+            alignment < (size_t) OPTIMAL_ALIGNMENT ? (size_t) OPTIMAL_ALIGNMENT : alignment;
+    if (size != 0u && size_is_pow2(al)) {
+        void *p = heap_caps_aligned_alloc(al, size, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        if (p != nullptr) {
+            atomic_fetch_add_explicit(&g_heap_allocs, 1u, memory_order_relaxed);
+            return p;
+        }
+    }
+#endif
+    return heap_alloc_aligned(size, alignment);
 }
 
 void *heap_alloc_n_aligned(const size_t count, const size_t size, const size_t alignment) {

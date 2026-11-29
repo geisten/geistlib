@@ -1,0 +1,11 @@
+# Optional: PSRAM and flash at 120 MHz instead of 80. Experimental in
+# ESP-IDF 5.5 for octal PSRAM: it "works when the temperature is stable";
+# a drift of about 20 degrees C from the temperature at boot can crash PSRAM
+# accesses. Flash and PSRAM share the MSPI core clock, so 120 MHz PSRAM needs
+# the flash at 120 too. Measured on one board (2026-11-28, PSRAM model, DCache
+# autoload on): 94.0 -> 115.8 tokens/s. Build with
+#   idf.py -B build120 -D SDKCONFIG=build120/sdkconfig \
+#          -D SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.psram120" build
+CONFIG_IDF_EXPERIMENTAL_FEATURES=y
+CONFIG_SPIRAM_SPEED_120M=y
+CONFIG_ESPTOOLPY_FLASHFREQ_120M=y
