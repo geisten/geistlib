@@ -9,11 +9,11 @@
    "what": "__attribute__"
   },
   "__builtin": {
-   "max": 90,
+   "max": 93,
    "what": "__builtin_* calls and names"
   },
   "define_function": {
-   "max": 98,
+   "max": 99,
    "what": "function-like #define"
   },
   "define_object": {

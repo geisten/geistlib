@@ -195,16 +195,17 @@ def build_and_link(label, variables, tmp):
 def cpu_backends():
     """(backend, extra make variables) for each CPU backend this host builds.
     Apple clang also targets x86_64, so a Mac on arm64 builds cpu_x86 too,
-    with the plain mac target (no libomp for x86_64 here)."""
+    with the plain mac target (no libomp for x86_64 here). cpu_xtensa is
+    portable C off the chip, so every host builds it."""
     arch = platform.machine()
     if arch in ("arm64", "aarch64"):
-        out = [("cpu_neon", []), ("cpu_scalar", [])]
+        out = [("cpu_neon", []), ("cpu_scalar", []), ("cpu_xtensa", [])]
         if sys.platform == "darwin":
             cc = os.environ.get("CC", "cc")
             out.append(("cpu_x86", ["TARGET=mac", f"CC={cc} -arch x86_64",
                                     "EXTRA_CFLAGS=-march=x86-64-v3 -mtune=generic"]))
         return out
-    return [("cpu_x86", []), ("cpu_scalar", [])]
+    return [("cpu_x86", []), ("cpu_scalar", []), ("cpu_xtensa", [])]
 
 
 def matrix():

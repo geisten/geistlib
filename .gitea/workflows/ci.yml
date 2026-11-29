@@ -794,6 +794,14 @@ jobs:
         env:
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
         run: make fuzz-libfuzzer TARGET=linux CC=clang-19 FUZZ_CC=clang-19 BACKENDS="cpu_x86 cpu_scalar" GEMM_PROVIDER=native FUZZ_SECONDS=30 DECKNET=1
+      # cpu_xtensa (ESP32-S3) is portable C apart from its PIE kernels, so a
+      # host checks its tables, and its I2_S integers against cpu_x86's W2A8
+      # kernel (docs/ESP32S3.md). No other leg builds it.
+      - name: Build + unit tests (cpu_xtensa on a host, I2_S parity with cpu_x86)
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
+        run: |
+          make clean TARGET=linux
+          make test-unit TARGET=linux CC=gcc-14 BACKENDS="cpu_xtensa cpu_x86 cpu_scalar" GEMM_PROVIDER=native AUTO_FETCH_MODEL=0 FILTER=cpu_xtensa
 
   # Audio harness smoke (#234): runs bench_audio_encode and
   # test_audio_latency_e2e, which SKIP elsewhere for missing fixtures. The
