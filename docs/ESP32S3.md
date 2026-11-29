@@ -8,7 +8,7 @@ was run on a board from what was only built.
 
 | Piece | Where | State |
 |---|---|---|
-| Backend `cpu_xtensa` | `src/backends/cpu_xtensa/` | `cpu_scalar`'s tables under its own name, except I2_S and dense F16 weights and `rmsnorm`. Host test: `tests/test_backend_cpu_xtensa_unit.c` |
+| Backend `cpu_xtensa` | `src/backends/cpu_xtensa/` | `cpu_scalar`'s tables under its own name, except I2_S and dense F16 weights, `rmsnorm` and attention over an FP32 KV cache. Host test: `tests/test_backend_cpu_xtensa_unit.c` |
 | Dense F16, copied once to int8 (W8A8) or FP32 | `linear_f16.c`, `pie_q8.S` | bound; int8 where n_in is a multiple of 32 (the logits move by the two roundings), else FP32, which matches `cpu_scalar` to rounding (order of additions) |
 | I2_S (BitNet b1.58) on int8 activations | `linear_i2s.c`, `pie_i2s.S` | bound; reads the weight as stored, no repack. Bit-identical to the W2A8 oracle of `cpu_x86` (`tests/test_cpu_xtensa_i2s_parity_unit.c`) |
 | ESP-IDF component | `ports/esp32s3/components/geist/` | builds the library with ESP-IDF 5.5; sources and `-D` flags come from `make print-lib-sources` / `print-lib-defines` |

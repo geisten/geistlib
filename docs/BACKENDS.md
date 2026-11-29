@@ -58,9 +58,9 @@ and TSan on concurrency: [CI_COVERAGE.md](CI_COVERAGE.md).
 Built with `BACKENDS="cpu_xtensa"`, by the ESP-IDF component in
 `ports/esp32s3/` or on any host. It is `cpu_scalar` under a name of its own,
 except that I2_S weights (BitNet b1.58) run on int8 activations through a PIE
-kernel that reads the weight as stored, and a dense F16 weight is copied
-once to int8 or FP32; `auto` picks it only where no other
-CPU backend is compiled in. What runs on the chip, what was measured and what is open:
+kernel that reads the weight as stored, a dense F16 weight is copied once to
+int8 or FP32, and attention over an FP32 KV cache has a kernel of its own;
+`auto` picks it only where no other CPU backend is compiled in. What runs on the chip, what was measured and what is open:
 [ESP32S3.md](ESP32S3.md).
 
 ## Metal (Apple GPU, experimental)
