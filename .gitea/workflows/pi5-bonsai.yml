@@ -1,0 +1,69 @@
+# Ternary Bonsai 4B and 8B (PQ2_0) on the 4 GB Raspberry Pi 5 (board gl-2):
+# decode and prefill tok/s and peak RSS from bench_perf_sweep, same arguments
+# as benchmark/results/BONSAI-PRISM.md, three runs per model. Manual only.
+#
+#   tea actions workflows dispatch --login git.geisten.net --repo geisten/geistlib --ref <branch> pi5-bonsai.yml
+name: pi5-bonsai
+
+on:
+  workflow_dispatch:
+    inputs:
+      runs:
+        description: "runs per model"
+        default: "3"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pi5
+  cancel-in-progress: false
+
+jobs:
+  bonsai:
+    runs-on: pi5
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: board
+        run: |
+          git rev-parse HEAD; uname -a; free -m; df -h "$HOME"
+      # ponytail: models cached in ~/models-bonsai outside the workspace, SHA-gated.
+      - name: models (SHA-gated)
+        run: |
+          mkdir -p ~/models-bonsai && cd ~/models-bonsai
+          get() {
+            [ -f "$2" ] && echo "$3  $2" | sha256sum -c --quiet && return
+            curl -fL --retry 3 -o "$2.part" "https://huggingface.co/prism-ml/$1/resolve/$4/$2"
+            echo "$3  $2.part" | sha256sum -c && mv "$2.part" "$2"
+          }
+          get Ternary-Bonsai-4B-gguf Ternary-Bonsai-4B-PQ2_0.gguf 829abec7eb92f5bf464762be7c9e8a45d777c714543a1474fc90cee20e698beb a3eb42bafe873f9686bc97486c43b72ef7d75ec8
+          get Ternary-Bonsai-8B-gguf Ternary-Bonsai-8B-PQ2_0.gguf 1376f942aa90e60f7b570c1d81b3916fea1315ff85aa1c4d19006af68fb4b922 c2aefbeb4b24469cd11579c3384b990404c17a30
+      - name: build (TARGET=pi5)
+        run: ~/bin/with-pi-lock make TARGET=pi5 bin
+      - name: board must be cool and idle before measuring
+        run: sh scripts/pi-cool-gate.sh
+      - name: measure
+        env:
+          RUNS: ${{ inputs.runs }}
+        run: |
+          OUT="$RUNNER_TEMP/bonsai" && mkdir -p "$OUT"
+          for i in $(seq "$RUNS"); do
+            for m in 4B 8B; do
+              OMP_NUM_THREADS=4 OMP_WAIT_POLICY=active ~/bin/with-pi-lock \
+                bin/pi5/release/tests/bench_perf_sweep --gguf ~/models-bonsai/Ternary-Bonsai-$m-PQ2_0.gguf \
+                --seq-lens 32,512 --decode-n 64 --warmup 1 --repeats 2 \
+                | tee "$OUT/$m-run$i.txt"
+            done
+          done
+          grep -h '^{' "$OUT"/*.txt >> "$GITHUB_STEP_SUMMARY" || true
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        with:
+          retention-days: 14
+          name: pi5-bonsai-${{ github.run_id }}
+          path: ${{ runner.temp }}/bonsai/
+          if-no-files-found: ignore
+      - name: thermal state after the run
+        if: always()
+        run: sh scripts/pi-cool-gate.sh --report
