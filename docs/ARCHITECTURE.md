@@ -80,7 +80,7 @@ shrinks.
 | backend_common | `src/backends/common/` | base, public, quant | the shared compute library: GEMM facade, gemma4 kernels, KIVI, host buffers |
 | cpu_neon | `src/backends/cpu_neon/` | base, public, quant, backend_common | backend: Apple Silicon and ARM64 |
 | cpu_scalar | `src/backends/cpu_scalar/` | base, public, quant, backend_common | backend: the portable reference |
-| cpu_xtensa | `src/backends/cpu_xtensa/` | base, public, quant, backend_common, cpu_scalar | backend: Xtensa LX7 of the ESP32-S3; cpu_scalar's tables under its own name, plus a PIE kernel for I2_S weights (docs/ESP32S3.md) |
+| cpu_xtensa | `src/backends/cpu_xtensa/` | base, public, quant, backend_common, cpu_scalar | backend: Xtensa LX7 of the ESP32-S3; cpu_scalar's tables under its own name, with kernels of its own for I2_S and dense F16 weights, rmsnorm and attention over an FP32 KV cache (docs/ESP32S3.md) |
 | cpu_x86 | `src/backends/cpu_x86/` | base, public, quant, backend_common, cpu_scalar | backend: x86-64-v3 with AVX-512/VNNI dispatch; falls back to cpu_scalar, the portable reference, for the fused table, the resolver and the kernels it has none of its own for (#441) |
 | metal | `src/backends/metal/` | base, public, quant, backend_common | backend: Apple GPU |
 | vulkan | `src/backends/vulkan/` | base, public, quant, backend_common | backend: Vulkan GPU |
@@ -463,7 +463,7 @@ Per directory, the file to open first:
 | `src/backends/cpu_neon/` | `weight_resolve.c` | load-time kernel binding, NEON kernels |
 | `src/backends/cpu_x86/` | `backend.c` | AVX-512/VNNI kernels, runtime dispatch |
 | `src/backends/cpu_scalar/` | `backend.c` | the portable correctness oracle (except ternary — see below) |
-| `src/backends/cpu_xtensa/` | `backend.c` | ESP32-S3: cpu_scalar's tables, plus a PIE kernel for I2_S on int8 activations |
+| `src/backends/cpu_xtensa/` | `backend.c` | ESP32-S3: cpu_scalar's tables, with kernels of its own for I2_S and dense F16 weights, rmsnorm and FP32 KV attention |
 | `src/backends/metal/` | `ops.c` | Apple-GPU path (shaders in `metal_shaders.h`) |
 | `src/backends/vulkan/` | `ops.c` | Linux/NVIDIA-GPU path (SPIR-V in `shaders/`) |
 | `src/formats/gguf/` | `common.c` | per-quant decode (one file per format) |

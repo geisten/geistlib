@@ -4,7 +4,7 @@ Backends are compiled in with `BACKENDS="..."` at build time (run `make clean`
 when you change the list). `geist_backend_create("auto")` picks `metal` on
 Apple Silicon when it is compiled in and finds a GPU; otherwise, and on every
 other platform, the first compiled CPU backend in preference order —
-`cpu_neon`, `cpu_x86`, `cpu_scalar`. Vulkan is selected only by name.
+`cpu_neon`, `cpu_x86`, `cpu_scalar`, `cpu_xtensa`. Vulkan is selected only by name.
 `GEIST_BACKEND=<name>` replaces `"auto"` with that name. A model that Metal
 picked by `"auto"` cannot run (a weight format it has no kernel for, or a GPU
 memory-budget refusal) loads on the CPU backend instead; see

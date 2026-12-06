@@ -45,6 +45,11 @@ weights are noise, so this says nothing about language):
 | Prefill of 5 tokens | 240.2 ms from flash (first touch), 30.7 ms from PSRAM |
 | Load | 220 ms from flash, 221 ms from PSRAM (the head is quantized at load) |
 
+The tree as merged (#617; same board, PSRAM at 80 MHz, one run of each
+example, 2026-11-29) passes every check of both examples: 53.8 tokens/s
+from flash, 94.7 from PSRAM and 100.9 from PSRAM with the FP32 KV cache;
+1210.8 ms per deck check.
+
 Where the time went one step earlier, before the DCache autoload (11.6 ms
 per token, the 85.9 tokens/s row below; 24 decode steps, PSRAM, int8 KV):
 the backend's own profile (`cpu_xtensa_profile_report`), and what the arch
@@ -88,7 +93,8 @@ run went from 23.2 to 43.6 tokens/s.
 
 A project of its own adds `ports/esp32s3/components` to `EXTRA_COMPONENT_DIRS`,
 requires `geist`, and copies the stack sizes from the example's
-`sdkconfig.defaults` (next section). On a host:
+`sdkconfig.defaults` (next section). On an x86-64 host (elsewhere leave
+`cpu_x86` out; the parity test against its W2A8 oracle is then not built):
 
     make BACKENDS="cpu_xtensa cpu_x86 cpu_scalar" test-unit FILTER=cpu_xtensa
 
@@ -235,12 +241,15 @@ the cache's size, four times int8's, starts to matter.
 `rmsnorm` is the backend's own (`elementwise.c`): `cpu_scalar` sums the
 squares in double, which this chip does in software, about 1 us per element.
 The float sum is not bit-exact to it; on the model above the logits agree
-to six digits. It has no unit test of its own yet. Every other primitive is
+to six digits. It has no unit test of its own yet. Attention over an FP32
+KV cache is the backend's own as well (`attention.c`, see "Prefill"; the
+unit test compares it with the shared reference). Every other primitive is
 `cpu_scalar`'s.
 
 With `GEIST_PROFILE_FORWARD` set when the backend is created, the backend
 counts the time in its primitives and linear kernels;
-`cpu_xtensa_profile_report()` prints it and starts the counters again.
+`cpu_xtensa_profile_report(reset)` prints it and, with `reset`, starts the
+counters again.
 
 ## Memory
 
@@ -251,7 +260,9 @@ from `malloc`. `bitnet_check` therefore lets `malloc` use the PSRAM
 
 ## Open
 
-- No trained model has run on the chip, only the synthetic one.
+- The examples in the tree run a synthetic model only. The trained models
+  measured on the chip ("Prefill", "KV cache") are small ones from outside
+  the tree (2 layers, d 256).
 - Reading the weights still sets the token rate: the I2_S row dots take
   3.7 ms per token from PSRAM at 120 MHz with autoload, 2.3 from internal
   RAM. A manual preload of the next weight (`Cache_Start_DCache_Preload`
@@ -269,4 +280,7 @@ from `malloc`. `bitnet_check` therefore lets `malloc` use the PSRAM
 - Every `cpu_scalar` kernel is float. The chip has a single-precision FPU and
   no vector float.
 - One core is used (`OPENMP=0`).
-- CI does not build the port.
+- No CI job has an Xtensa toolchain. CI builds the backend on an x86-64 host
+  and runs its two tests ([CI_COVERAGE.md](CI_COVERAGE.md)); the PIE
+  kernels, the `mmap` shim and the component are checked only by building
+  the examples with ESP-IDF and running them on a board.

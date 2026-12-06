@@ -22,6 +22,7 @@ architecture decisions for the reasons behind the design.
 | :-- | :-- |
 | [Models](MODELS.md) | Supported families, downloads, vision and audio towers |
 | [Backends](BACKENDS.md) | CPU, Metal and Vulkan support, settings and memory |
+| [ESP32-S3](ESP32S3.md) | Experimental `cpu_xtensa` backend and ESP-IDF port: what ran on a board, measurements, open points |
 | [Offload](OFFLOAD.md) | Current layer planning, prefill routing and expert placement |
 | [BitNet embeddings](BITNET_EMBEDDINGS_PLAN.md) | Conversion, pooling, API, verified behavior and remaining limits |
 | [Decision scoring](DECISION.md) | Optional numeric candidate scoring (`DECISION=1`) |
