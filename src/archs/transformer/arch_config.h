@@ -424,6 +424,11 @@ struct geist_arch_config {
     size_t dn_head_k;      /* linear_key_head_dim    (0.8B: 128) */
     size_t dn_head_v;      /* linear_value_head_dim  (0.8B: 128) */
     size_t dn_conv_kernel; /* causal depthwise conv width (4) */
+    /* qwen4exp: the DeltaNet output gate is sigmoid(z), not silu(z). */
+    bool dn_gate_sigmoid;
+    /* qwen4exp: no output_norm tensor; the family's last ffn_block leaves
+     * the head's input in h_out (its hyper-connection head mixer). */
+    bool no_output_norm;
 };
 
 /* The MoE's expert slots (routed, then shared) and selections per token. */

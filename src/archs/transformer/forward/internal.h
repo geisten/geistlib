@@ -99,6 +99,11 @@ struct transformer_layer_forward_ctx {
     bool x_prenormed;
     bool ffn_x_prenormed;
     bool out_scaled;
+    /* The family wraps the block (qwen4exp's hyper-connections): the
+     * DeltaNet block reads its input from scratch_normed and leaves its
+     * output in scratch_o, blk_moe_ffn reads scratch_pre_ff and leaves its
+     * output in moe_acc; neither norms nor adds a residual. */
+    bool block_only;
 
     struct geist_buffer *k_cache_buf;
     struct geist_buffer *v_cache_buf;

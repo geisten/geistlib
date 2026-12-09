@@ -846,7 +846,9 @@ enum geist_status blk_moe_ffn(struct transformer_layer_forward_ctx *ctx) {
 
     uint64_t          t0 = transformer_profile_enabled(&g_moe_profile) ? geist_now_ns() : 0;
     enum geist_status s =
-            blk_norm(ctx, d, sess->scratch_h_post_attn, &L->ffn_norm, &L->ffn_norm_b, x);
+            ctx->block_only
+                    ? GEIST_OK
+                    : blk_norm(ctx, d, sess->scratch_h_post_attn, &L->ffn_norm, &L->ffn_norm_b, x);
     moe_profile_mark(MOE_PROFILE_NORM, &t0);
     if (s == GEIST_OK) {
         struct geist_tensor t_x = view_2d(x, ctx->SEQ, (int64_t) d);
@@ -859,7 +861,7 @@ enum geist_status blk_moe_ffn(struct transformer_layer_forward_ctx *ctx) {
     }
     /* #201: a decode step routes and runs its experts on the device; so do
      * the rows of a batched decode (#245). */
-    if (moe_gpu_device(sess, (size_t) ctx->layer_idx, seq, ctx->decode_rows)) {
+    if (!ctx->block_only && moe_gpu_device(sess, (size_t) ctx->layer_idx, seq, ctx->decode_rows)) {
         s = moe_gpu_device_ffn(
                 sess, (size_t) ctx->layer_idx, seq, x, sess->scratch_h_post_attn, ctx->h_out_buf);
         moe_profile_mark(MOE_PROFILE_EXPERTS, &t0);
@@ -1119,7 +1121,7 @@ enum geist_status blk_moe_ffn(struct transformer_layer_forward_ctx *ctx) {
                                     j->hot,
                                     cold,
                                     sess->moe_acc);
-        if (s == GEIST_OK)
+        if (s == GEIST_OK && !ctx->block_only)
             s = blk_add(ctx, d, sess->scratch_h_post_attn, sess->moe_acc, ctx->h_out_buf);
         moe_profile_mark(MOE_PROFILE_SUM, &t0);
         return s;
@@ -1142,6 +1144,8 @@ enum geist_status blk_moe_ffn(struct transformer_layer_forward_ctx *ctx) {
         }
     }
     v->buffer_unmap(sess->moe_acc);
+    if (ctx->block_only)
+        return GEIST_OK;
     s = blk_add(ctx, d, sess->scratch_h_post_attn, sess->moe_acc, ctx->h_out_buf);
     moe_profile_mark(MOE_PROFILE_SUM, &t0);
     return s;

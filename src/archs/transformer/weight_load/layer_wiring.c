@@ -450,6 +450,75 @@ enum geist_status load_layer_slices(struct transformer_arch_state    *st,
             st, gguf, L, name, nullptr, n_slices, n_out, n_in, true, out_views, out_weights);
 }
 
+enum geist_status load_layer_row_parts(struct transformer_arch_state    *st,
+                                       struct gguf_ctx                  *gguf,
+                                       struct transformer_layer_weights *L,
+                                       const char                       *name,
+                                       size_t                            n_parts,
+                                       size_t                            n_in,
+                                       const size_t                      rows[static n_parts],
+                                       struct geist_tensor               views[static n_parts],
+                                       struct geist_weight               weights[static n_parts]) {
+    struct geist_backend            *be    = st->backend;
+    const struct geist_backend_vtbl *v     = be->desc->vtbl;
+    size_t                           total = 0, elems = 0;
+    for (size_t i = 0; i < n_parts; i++) {
+        if (rows[i] == 0 || ckd_add(&total, total, rows[i])) {
+            total = 0;
+            break;
+        }
+    }
+    if (total == 0 || n_in == 0 || ckd_mul(&elems, total, n_in)) {
+        geist_backend_set_error(be, GEIST_E_FORMAT, "transformer: '%s' has no valid shape", name);
+        return GEIST_E_FORMAT;
+    }
+    const struct gguf_tensor_t *t   = nullptr;
+    struct geist_buffer        *buf = nullptr;
+    enum geist_status s = load_tensor_to_buffer(st, gguf, name, elems, WEIGHT_LINEAR, &t, &buf);
+    if (s == GEIST_OK)
+        s = layer_keep(st, L, buf, name);
+    if (s != GEIST_OK)
+        return s;
+    const struct dtype_map_entry dm = map_gguf_dtype(t->dtype);
+    if (!dm.supported || t->nbytes % total != 0) {
+        geist_backend_set_error(be,
+                                GEIST_E_UNSUPPORTED,
+                                "transformer: '%s' (%s) cannot be split by rows",
+                                name,
+                                gguf_dtype_name(t->dtype));
+        return GEIST_E_UNSUPPORTED;
+    }
+    /* Every format packs whole rows: part i is a contiguous byte range. */
+    const size_t   row_bytes = t->nbytes / total;
+    const uint8_t *host      = (const uint8_t *) v->buffer_map(buf);
+    if (host == nullptr) {
+        geist_backend_set_error(
+                be, GEIST_E_BACKEND, "transformer: buffer_map(%s) returned null", name);
+        return GEIST_E_BACKEND;
+    }
+    size_t off = 0;
+    for (size_t i = 0; i < n_parts && s == GEIST_OK; i++) {
+        views[i] = make_view_2d(buf, dm.dtype, dm.layout, (int64_t) rows[i], (int64_t) n_in);
+        views[i].offset += (int64_t) off;
+        weights[i] = (struct geist_weight) {
+                .raw        = host + views[i].offset,
+                .raw_nbytes = rows[i] * row_bytes,
+                .n_in       = (int32_t) n_in,
+                .n_out      = (int32_t) rows[i],
+                .dtype      = (uint16_t) dm.dtype,
+        };
+        off += rows[i] * row_bytes;
+        if (v->resolve_weight == nullptr)
+            continue;
+        be->calibration.locked = true;
+        s                      = v->resolve_weight(be, &weights[i]);
+        if (s == GEIST_E_UNSUPPORTED)
+            s = refuse_unresolved(be, name, gguf_dtype_name(t->dtype));
+    }
+    v->buffer_unmap(buf);
+    return s;
+}
+
 enum geist_status moe_wire_layer(struct transformer_arch_state    *st,
                                  struct gguf_ctx                  *gguf,
                                  struct transformer_layer_weights *L,
@@ -1107,6 +1176,9 @@ load_globals(struct geist_backend *be, struct gguf_ctx *gguf, struct transformer
     }
     if (s != GEIST_OK) {
         return s;
+    }
+    if (st->config.no_output_norm) {
+        return GEIST_OK; /* and no biases: the family declares none */
     }
     struct geist_buffer *buf = nullptr;
     s = st->config.output_norm_scale != 0.0f

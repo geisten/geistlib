@@ -60,6 +60,11 @@ static inline float silu_f(float v) {
     return (v >= 0.0f) ? v / (1.0f + e) : (v * e) / (1.0f + e);
 }
 
+/* The output gate: silu(z), or sigmoid(z) for qwen4exp. */
+static inline float dn_gate(float z, bool sigmoid) {
+    return sigmoid ? 1.0f / (1.0f + expf(-z)) : silu_f(z);
+}
+
 /* RMS-normalize `n` values of x in place with weight w (plain 1-centered
  * weight — the GGUF converter bakes any zero-centering in). */
 static void rmsnorm_row(float *x, const float *w, size_t n, float eps) {
@@ -547,7 +552,8 @@ struct dn_prefill_job {
     size_t        seq, n_kh, n_vh, d_k, d_v, K, keyd, vald, convd, ws_f;
     float         eps, qscale;
     bool          fresh;
-    atomic_size_t next_slot; /* the next range's staging slot, below nthr */
+    bool          gate_sigmoid; /* config.dn_gate_sigmoid */
+    atomic_size_t next_slot;    /* the next range's staging slot, below nthr */
 };
 
 /* Tokens [t0, t1): conv + silu (reads only pre-conv qkv + old state, so
@@ -651,7 +657,7 @@ static void dn_prefill_heads(void *ctx, size_t h0, size_t h1) {
             float *z_t = zg + t * vald + hv * d_v;
             rmsnorm_row(o_t, nrm, d_v, eps);
             for (size_t i = 0; i < d_v; i++)
-                z_t[i] = o_t[i] * silu_f(z_t[i]); /* gate read, then slot reused as mix */
+                z_t[i] = o_t[i] * dn_gate(z_t[i], j->gate_sigmoid); /* read, then reused */
         }
     }
 }
@@ -715,33 +721,34 @@ static bool dn_run_prefill_chunked(struct transformer_arch_session *sess,
     else
         memcpy(old_cst, cstate, old_f * sizeof(float));
 
-    struct dn_prefill_job job = {.y       = y,
-                                 .betas   = betas,
-                                 .gs      = gs,
-                                 .ws_all  = ws_all,
-                                 .S       = S,
-                                 .zg      = zg,
-                                 .old_cst = old_cst,
-                                 .qkv     = qkv,
-                                 .convw   = convw,
-                                 .bb      = bb,
-                                 .baa     = baa,
-                                 .aw      = aw,
-                                 .dtb     = dtb,
-                                 .nrm     = nrm,
-                                 .seq     = seq,
-                                 .n_kh    = n_kh,
-                                 .n_vh    = n_vh,
-                                 .d_k     = d_k,
-                                 .d_v     = d_v,
-                                 .K       = K,
-                                 .keyd    = keyd,
-                                 .vald    = vald,
-                                 .convd   = convd,
-                                 .ws_f    = ws_f,
-                                 .eps     = eps,
-                                 .qscale  = qscale,
-                                 .fresh   = fresh};
+    struct dn_prefill_job job = {.y            = y,
+                                 .betas        = betas,
+                                 .gs           = gs,
+                                 .ws_all       = ws_all,
+                                 .S            = S,
+                                 .zg           = zg,
+                                 .old_cst      = old_cst,
+                                 .qkv          = qkv,
+                                 .convw        = convw,
+                                 .bb           = bb,
+                                 .baa          = baa,
+                                 .aw           = aw,
+                                 .dtb          = dtb,
+                                 .nrm          = nrm,
+                                 .seq          = seq,
+                                 .n_kh         = n_kh,
+                                 .n_vh         = n_vh,
+                                 .d_k          = d_k,
+                                 .d_v          = d_v,
+                                 .K            = K,
+                                 .keyd         = keyd,
+                                 .vald         = vald,
+                                 .convd        = convd,
+                                 .ws_f         = ws_f,
+                                 .eps          = eps,
+                                 .gate_sigmoid = sess->model->config.dn_gate_sigmoid,
+                                 .qscale       = qscale,
+                                 .fresh        = fresh};
     /* Conv + silu for every token, then gating scalars. */
     geist_par_for(seq, dn_prefill_conv_rows, &job);
 
@@ -766,6 +773,7 @@ struct dn_step_job {
     float       *S, *z_t, *o_t; /* o_t aliases z_t */
     size_t       n_kh, d_k, d_v;
     float        eps;
+    bool         gate_sigmoid; /* config.dn_gate_sigmoid */
 };
 
 /* V-heads [h0, h1): gating scalars, the delta-rule recurrence, then the
@@ -811,7 +819,7 @@ static void dn_step_heads(void *ctx, size_t h0, size_t h1) {
          * so read the gate BEFORE overwriting. */
         rmsnorm_row(o_h, nrm, d_v, eps);
         for (size_t i = 0; i < d_v; i++) {
-            const float gate  = silu_f(z_t[hv * d_v + i]);
+            const float gate  = dn_gate(z_t[hv * d_v + i], j->gate_sigmoid);
             o_t[hv * d_v + i] = o_h[i] * gate;
         }
     }
@@ -883,7 +891,8 @@ transformer_layer_run_deltanet_block(struct transformer_layer_forward_ctx *ctx) 
     struct geist_tensor t_x_2d  = view_2d(sess->scratch_normed, ctx->SEQ, st->d_model);
     struct geist_tensor t_gamma = view_1d(L->attn_norm.buffer, st->d_model);
     uint64_t            t0      = transformer_profile_enabled(&g_dn_profile) ? geist_now_ns() : 0;
-    enum geist_status   s       = prims->rmsnorm(be, &t_h_2d, &t_gamma, eps, &t_x_2d);
+    enum geist_status   s =
+            ctx->block_only ? GEIST_OK : prims->rmsnorm(be, &t_h_2d, &t_gamma, eps, &t_x_2d);
     if (s != GEIST_OK)
         return s;
     dn_profile_mark(DN_PROFILE_NORM, &t0);
@@ -959,7 +968,9 @@ transformer_layer_run_deltanet_block(struct transformer_layer_forward_ctx *ctx) 
     bool       rows_written = false;
     const bool rows_req     = sess->dn_txn_active && sess->dn_rows_req && seq == sess->dn_txn_k &&
                               sess->dn_row_S_buf != nullptr;
-    if (fused != nullptr && fused->deltanet_mix != nullptr) {
+    /* The backend mixers gate with silu only: a sigmoid gate (qwen4exp)
+     * runs the host oracle. */
+    if (fused != nullptr && fused->deltanet_mix != nullptr && !st->config.dn_gate_sigmoid) {
         struct geist_tensor t_conv_w = view_2d(L->dn_conv.buffer, (int64_t) convd, (int64_t) K);
         struct geist_tensor t_aw     = view_1d(L->dn_a.buffer, (int64_t) n_vh);
         struct geist_tensor t_dtb    = view_1d(L->dn_dt_bias.buffer, (int64_t) n_vh);
@@ -1171,21 +1182,22 @@ transformer_layer_run_deltanet_block(struct transformer_layer_forward_ctx *ctx) 
             float       *z_t = zg + t * vald;
             float       *o_t = mix + t * vald; /* == z_t buffer, overwritten below */
 
-            const struct dn_step_job job = {.q    = q,
-                                            .k    = k,
-                                            .val  = val,
-                                            .b_t  = b_t,
-                                            .a_t  = a_t,
-                                            .aw   = aw,
-                                            .dtb  = dtb,
-                                            .nrm  = nrm,
-                                            .S    = S,
-                                            .z_t  = z_t,
-                                            .o_t  = o_t,
-                                            .n_kh = n_kh,
-                                            .d_k  = d_k,
-                                            .d_v  = d_v,
-                                            .eps  = eps};
+            const struct dn_step_job job = {.q            = q,
+                                            .k            = k,
+                                            .val          = val,
+                                            .b_t          = b_t,
+                                            .a_t          = a_t,
+                                            .aw           = aw,
+                                            .dtb          = dtb,
+                                            .nrm          = nrm,
+                                            .S            = S,
+                                            .z_t          = z_t,
+                                            .o_t          = o_t,
+                                            .n_kh         = n_kh,
+                                            .d_k          = d_k,
+                                            .d_v          = d_v,
+                                            .eps          = eps,
+                                            .gate_sigmoid = st->config.dn_gate_sigmoid};
             geist_par_for(n_vh, dn_step_heads, (void *) &job);
         }
 
@@ -1219,7 +1231,7 @@ transformer_layer_run_deltanet_block(struct transformer_layer_forward_ctx *ctx) 
     struct geist_tensor t_o_2d = view_2d(sess->scratch_o, ctx->SEQ, st->d_model);
     s                          = linear_w_or_legacy(
             be, v, mix_buf, sess->scratch_o, &L->dn_out_w, seq, &t_mix, &L->dn_out, &t_o_2d);
-    if (s != GEIST_OK)
+    if (s != GEIST_OK || ctx->block_only)
         return s;
     struct geist_tensor t_h_post = view_2d(sess->scratch_h_post_attn, ctx->SEQ, st->d_model);
     s                            = prims->add(be, &t_h_2d, &t_o_2d, &t_h_post);

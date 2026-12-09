@@ -134,6 +134,9 @@ struct transformer_family {
     void (*session_free)(struct transformer_arch_session *sess);
     enum geist_status (*attention_block)(struct transformer_layer_forward_ctx *ctx);
     enum geist_status (*ffn_block)(struct transformer_layer_forward_ctx *ctx);
+    /* Optional: a DeltaNet layer's token mixer in place of the shared
+     * DeltaNet block (qwen4exp wraps it in its hyper-connections). */
+    enum geist_status (*deltanet_block)(struct transformer_layer_forward_ctx *ctx);
 };
 
 /* The family tables and their names, one per line of family_list.h. A
