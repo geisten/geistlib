@@ -789,7 +789,7 @@ layer_tensor(char name[static 64], const struct transformer_layer_weights *L, co
     if (st->family != nullptr && st->family->wire_layer != nullptr) {
         s = st->family->wire_layer(st, gguf, L);
     }
-    if (s == GEIST_OK) {
+    if (s == GEIST_OK && L->attn_norm.buffer == nullptr) {
         s = load_layer_norm(
                 st, gguf, L, layer_tensor(name, L, "attn_norm.weight"), st->d_model, &L->attn_norm);
     }

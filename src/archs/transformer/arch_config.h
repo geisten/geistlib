@@ -429,6 +429,18 @@ struct geist_arch_config {
     /* qwen4exp: no output_norm tensor; the family's last ffn_block leaves
      * the head's input in h_out (its hyper-connection head mixer). */
     bool no_output_norm;
+    /* qwen4exp hyper-connections: hc parallel residual streams of HIDDEN
+     * (0: none), mixed through a rank-hc_rank gate. */
+    size_t hc;
+    size_t hc_rank;
+    /* qwen4exp n-gram embedding (state ngram_table set): the layer that
+     * reads it, each
+     * row's width, the conv kernel over the layer's history and the id a
+     * soft token hashes as. The hash's constants are the state's ngram. */
+    int     ngram_layer;
+    size_t  ngram_head_dim;
+    size_t  ngram_conv_kernel;
+    int32_t ngram_image_token;
 };
 
 /* The MoE's expert slots (routed, then shared) and selections per token. */

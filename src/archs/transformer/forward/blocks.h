@@ -285,3 +285,8 @@ struct moe_router {
  * rows, the GPU's hot-expert buffers); a MoE family's session hooks. */
 [[nodiscard]] enum geist_status moe_session_alloc(struct transformer_arch_session *sess);
 void                            moe_session_free(struct transformer_arch_session *sess);
+
+/* qwen4exp's blocks (forward/qwen4exp.c, families/qwen35.c). */
+[[nodiscard]] enum geist_status q4x_attention_block(struct transformer_layer_forward_ctx *ctx);
+[[nodiscard]] enum geist_status q4x_deltanet_block(struct transformer_layer_forward_ctx *ctx);
+[[nodiscard]] enum geist_status q4x_ffn_block(struct transformer_layer_forward_ctx *ctx);

@@ -1,0 +1,371 @@
+/*
+ * src/archs/transformer/forward/qwen4exp.c - qwen4exp's blocks: the
+ * hyper-connection residual around the shared token mixers and MoE FFN,
+ * the n-gram embedding stage, the head mixer. See families/qwen35.c.
+ *
+ * The residual R [seq, hc, HIDDEN] lives in sess->hc_res for one pass over
+ * the layers; h_in / h_out carry nothing between layers except the
+ * embedding into layer 0 and the head mixer's row out of the last one.
+ * Everything here runs on the host (CPU backends, which map buffers in
+ * place); the projections go through the backend's kernels.
+ *
+ * Same math as llama.cpp src/models/qwen4exp.cpp (build_hc_mix,
+ * build_hc_combine, build_ple).
+ */
+#define GEIST_INTERNAL_ARCH_LAYER
+
+#include "internal.h"
+#include "blocks.h"
+#include "ple_ngram.h"
+#include "gguf_dequant.h"
+
+#include <math.h>
+#include <string.h>
+
+static inline float sigmoidf(float x) {
+    return 1.0f / (1.0f + expf(-x));
+}
+
+/* 1 / rms(x[0, n)) for an RMSNorm with eps. */
+static float inv_rms(size_t n, const float x[static n], float eps) {
+    double ss = 0.0;
+    for (size_t i = 0; i < n; i++)
+        ss += (double) x[i] * x[i];
+    return 1.0f / sqrtf((float) (ss / (double) n) + eps);
+}
+
+/* y[s, :] = rmsnorm(x[s, :]) * g[s, :] for the hc rows of n of one token. */
+static void grouped_norm(size_t hc, size_t n, float eps, const float *x, const float *g, float *y) {
+    for (size_t s = 0; s < hc; s++) {
+        const float r = inv_rms(n, x + s * n, eps);
+        for (size_t c = 0; c < n; c++)
+            y[s * n + c] = x[s * n + c] * r * g[s * n + c];
+    }
+}
+
+static float *map_f(struct transformer_layer_forward_ctx *ctx, struct geist_buffer *b) {
+    return (float *) ctx->v->buffer_map(b);
+}
+
+/* The mixer before a block (or the head's, inject == nullptr): out[t, :] =
+ * mean_s(xn_s * sigmoid(gate_s)) with xn = grouped_norm(R), gate =
+ * up(silu(down(xn) / hc)); hc_inj[t, s] = inject(xn)[s] / hc. */
+static enum geist_status hc_mix(struct transformer_layer_forward_ctx *ctx,
+                                const struct geist_tensor            *norm,
+                                const struct geist_tensor            *down,
+                                const struct geist_weight            *down_w,
+                                const struct geist_tensor            *inject,
+                                const struct geist_weight            *inject_w,
+                                const struct geist_tensor            *up,
+                                const struct geist_weight            *up_w,
+                                struct geist_buffer                  *out) {
+    struct transformer_arch_session     *sess = ctx->sess;
+    const struct transformer_arch_state *st   = ctx->st;
+    const size_t hc = st->config.hc, d = st->d_model, wide = hc * d, rank = st->config.hc_rank;
+    const size_t seq    = ctx->seq;
+    const float  inv_hc = 1.0f / (float) hc;
+
+    const float *R  = map_f(ctx, sess->hc_res);
+    float       *xn = map_f(ctx, sess->hc_xn);
+    const float *g  = map_f(ctx, norm->buffer);
+    if (R == nullptr || xn == nullptr || g == nullptr)
+        return GEIST_E_BACKEND;
+    for (size_t t = 0; t < seq; t++)
+        grouped_norm(hc, d, ctx->eps, R + t * wide, g, xn + t * wide);
+    ctx->v->buffer_unmap(norm->buffer);
+    ctx->v->buffer_unmap(sess->hc_xn);
+    ctx->v->buffer_unmap(sess->hc_res);
+
+    enum geist_status s = blk_linear(ctx, sess->hc_xn, down, down_w, sess->hc_lo);
+    if (s == GEIST_OK && inject != nullptr)
+        s = blk_linear(ctx, sess->hc_xn, inject, inject_w, sess->hc_inj);
+    if (s != GEIST_OK)
+        return s;
+    float *lo = map_f(ctx, sess->hc_lo);
+    if (lo == nullptr)
+        return GEIST_E_BACKEND;
+    for (size_t i = 0; i < seq * rank; i++) {
+        const float v = lo[i] * inv_hc;
+        lo[i]         = v * sigmoidf(v);
+    }
+    ctx->v->buffer_unmap(sess->hc_lo);
+    if (inject != nullptr) {
+        float *inj = map_f(ctx, sess->hc_inj);
+        if (inj == nullptr)
+            return GEIST_E_BACKEND;
+        for (size_t i = 0; i < seq * hc; i++)
+            inj[i] *= inv_hc;
+        ctx->v->buffer_unmap(sess->hc_inj);
+    }
+    s = blk_linear(ctx, sess->hc_lo, up, up_w, sess->hc_gate);
+    if (s != GEIST_OK)
+        return s;
+
+    const float *gate = map_f(ctx, sess->hc_gate);
+    const float *x2   = map_f(ctx, sess->hc_xn);
+    float       *y    = map_f(ctx, out);
+    if (gate == nullptr || x2 == nullptr || y == nullptr)
+        return GEIST_E_BACKEND;
+    for (size_t t = 0; t < seq; t++) {
+        float *yt = y + t * d;
+        for (size_t c = 0; c < d; c++) {
+            float acc = 0.0f;
+            for (size_t k = 0; k < hc; k++)
+                acc += x2[t * wide + k * d + c] * sigmoidf(gate[t * wide + k * d + c]);
+            yt[c] = acc * inv_hc;
+        }
+    }
+    ctx->v->buffer_unmap(out);
+    ctx->v->buffer_unmap(sess->hc_xn);
+    ctx->v->buffer_unmap(sess->hc_gate);
+    return GEIST_OK;
+}
+
+/* R[t, s, :] += 2 * sigmoid(hc_inj[t, s]) * o[t, :]. */
+static enum geist_status hc_combine(struct transformer_layer_forward_ctx *ctx,
+                                    struct geist_buffer                  *o_buf) {
+    struct transformer_arch_session *sess = ctx->sess;
+    const size_t                     hc = ctx->st->config.hc, d = ctx->st->d_model;
+    float                           *R   = map_f(ctx, sess->hc_res);
+    const float                     *inj = map_f(ctx, sess->hc_inj);
+    const float                     *o   = map_f(ctx, o_buf);
+    if (R == nullptr || inj == nullptr || o == nullptr)
+        return GEIST_E_BACKEND;
+    for (size_t t = 0; t < ctx->seq; t++) {
+        for (size_t k = 0; k < hc; k++) {
+            const float w  = 2.0f * sigmoidf(inj[t * hc + k]);
+            float      *rt = R + (t * hc + k) * d;
+            for (size_t c = 0; c < d; c++)
+                rt[c] += w * o[t * d + c];
+        }
+    }
+    ctx->v->buffer_unmap(o_buf);
+    ctx->v->buffer_unmap(sess->hc_inj);
+    ctx->v->buffer_unmap(sess->hc_res);
+    return GEIST_OK;
+}
+
+/* Layer 0: every stream starts as the embedding. */
+static enum geist_status hc_init(struct transformer_layer_forward_ctx *ctx) {
+    const size_t hc = ctx->st->config.hc, d = ctx->st->d_model;
+    float       *R = map_f(ctx, ctx->sess->hc_res);
+    const float *h = map_f(ctx, ctx->h_in_buf);
+    if (R == nullptr || h == nullptr)
+        return GEIST_E_BACKEND;
+    for (size_t t = 0; t < ctx->seq; t++)
+        for (size_t k = 0; k < hc; k++)
+            memcpy(R + (t * hc + k) * d, h + t * d, d * sizeof(float));
+    ctx->v->buffer_unmap(ctx->h_in_buf);
+    ctx->v->buffer_unmap(ctx->sess->hc_res);
+    return GEIST_OK;
+}
+
+/* The n-gram rows of the chunk, gathered and dequantized into ple_emb
+ * [seq, heads * head_dim]; the ids come from tok_hist (written before the
+ * forward), -1 (a soft token) hashing as the image token. */
+static enum geist_status ngram_gather(struct transformer_layer_forward_ctx *ctx) {
+    const struct transformer_arch_state *st     = ctx->st;
+    struct transformer_arch_session     *sess   = ctx->sess;
+    const struct ple_ngram              *g      = &st->ngram;
+    const size_t                         n_prev = g->ngram - 1;
+    const size_t                         heads  = n_prev * g->heads_per_gram;
+    const size_t                         dim    = st->config.ngram_head_dim;
+    float                               *emb    = map_f(ctx, sess->ple_emb);
+    if (emb == nullptr || sess->tok_hist == nullptr)
+        return GEIST_E_BACKEND;
+    enum geist_status s = GEIST_OK;
+    for (size_t t = 0; t < ctx->seq && s == GEIST_OK; t++) {
+        const size_t p   = ctx->q_position + t;
+        int32_t      tok = sess->tok_hist[p];
+        if (tok < 0)
+            tok = st->config.ngram_image_token;
+        int32_t prev[PLE_NGRAM_MAX];
+        for (size_t j = 0; j < n_prev; j++) { /* oldest first */
+            const size_t back = n_prev - j;
+            prev[j]           = p >= back ? sess->tok_hist[p - back] : -1;
+        }
+        int32_t rows[PLE_NGRAM_HEADS_MAX];
+        ple_ngram_rows(g, tok, prev, rows);
+        for (size_t h = 0; h < heads; h++) {
+            if (!gguf_dequant_row_to_fp32(
+                        st->ngram_table, (size_t) rows[h], dim, emb + (t * heads + h) * dim)) {
+                geist_backend_set_error(
+                        ctx->be, GEIST_E_FORMAT, "qwen4exp: n-gram row %d unreadable", rows[h]);
+                s = GEIST_E_FORMAT;
+                break;
+            }
+        }
+    }
+    ctx->v->buffer_unmap(sess->ple_emb);
+    return s;
+}
+
+/* The n-gram stage before layer ngram_layer's mixer (build_ple):
+ *   key   = grouped_norm(ple_key(e)),  q = grouped_norm(R)
+ *   gate  = sigmoid(sign(sc) sqrt(|sc|)), sc_s = <key_s, q_s> / sqrt(HIDDEN)
+ *   gated = ple_value(e) * gate_s on every stream
+ *   R    += gated + silu(conv(grouped_norm(gated)))
+ * conv: depthwise, causal, kernel K dilated by the n-gram size over the
+ * positions' normed rows, which the ring keeps. */
+static enum geist_status ngram_stage(struct transformer_layer_forward_ctx *ctx) {
+    const struct transformer_arch_state *st   = ctx->st;
+    struct transformer_arch_session     *sess = ctx->sess;
+    struct transformer_layer_weights    *L    = ctx->L;
+    const size_t                         hc = st->config.hc, d = st->d_model, wide = hc * d;
+    const size_t                         K = st->config.ngram_conv_kernel, dil = st->ngram.ngram;
+    const size_t                         ring_n = sess->ple_ring_n;
+
+    enum geist_status s = ngram_gather(ctx);
+    if (s == GEIST_OK)
+        s = blk_linear(ctx, sess->ple_emb, &L->ple_key, &L->ple_key_w, sess->ple_k);
+    if (s == GEIST_OK)
+        s = blk_linear(ctx, sess->ple_emb, &L->ple_value, &L->ple_value_w, sess->ple_v);
+    if (s != GEIST_OK)
+        return s;
+
+    float       *R   = map_f(ctx, sess->hc_res);
+    float       *key = map_f(ctx, sess->ple_k);
+    const float *val = map_f(ctx, sess->ple_v);
+    float       *q   = map_f(ctx, sess->hc_xn); /* scratch: the mixer after us rewrites it */
+    float       *gtd = map_f(ctx, sess->hc_gate);
+    const float *nk  = map_f(ctx, L->ple_norm_key.buffer);
+    const float *nq  = map_f(ctx, L->ple_norm_query.buffer);
+    const float *nc  = map_f(ctx, L->ple_norm_conv.buffer);
+    const float *cw  = map_f(ctx, L->ple_conv.buffer); /* [wide, K] */
+    if (R == nullptr || key == nullptr || val == nullptr || q == nullptr || gtd == nullptr ||
+        nk == nullptr || nq == nullptr || nc == nullptr || cw == nullptr)
+        return GEIST_E_BACKEND;
+    const float inv_sqrt_d = 1.0f / sqrtf((float) d);
+    for (size_t t = 0; t < ctx->seq && s == GEIST_OK; t++) {
+        const size_t p  = ctx->q_position + t;
+        float       *Rt = R + t * wide, *kt = key + t * wide, *qt = q + t * wide;
+        float       *gt = gtd + t * wide;
+        grouped_norm(hc, d, ctx->eps, kt, nk, kt);
+        grouped_norm(hc, d, ctx->eps, Rt, nq, qt);
+        for (size_t k = 0; k < hc; k++) {
+            double dot = 0.0;
+            for (size_t c = 0; c < d; c++)
+                dot += (double) kt[k * d + c] * qt[k * d + c];
+            const float sc  = (float) dot * inv_sqrt_d;
+            const float mag = sqrtf(fmaxf(fabsf(sc), 1e-6f));
+            const float gw  = sigmoidf(sc < 0.0f ? -mag : sc > 0.0f ? mag : 0.0f);
+            for (size_t c = 0; c < d; c++)
+                gt[k * d + c] = val[t * d + c] * gw;
+        }
+        /* This position's normed row into the ring, then the conv over it
+         * and the K - 1 dilated predecessors (zeros before position 0). */
+        float *slot = sess->ple_ring + (p % ring_n) * wide;
+        grouped_norm(hc, d, ctx->eps, gt, nc, slot);
+        sess->ple_ring_pos[p % ring_n] = (int64_t) p;
+        const float *src[8]            = {};
+        for (size_t k = 0; k < K && k < 8; k++) {
+            const size_t back = (K - 1 - k) * dil;
+            if (back > p)
+                continue;
+            const size_t pp = p - back;
+            if (sess->ple_ring_pos[pp % ring_n] != (int64_t) pp) {
+                geist_backend_set_error(ctx->be,
+                                        GEIST_E_UNSUPPORTED,
+                                        "qwen4exp: n-gram history for position %zu is gone "
+                                        "(a rewind past the last %zu positions)",
+                                        pp,
+                                        ring_n);
+                s = GEIST_E_UNSUPPORTED;
+                break;
+            }
+            src[k] = sess->ple_ring + (pp % ring_n) * wide;
+        }
+        for (size_t c = 0; c < wide && s == GEIST_OK; c++) {
+            float acc = 0.0f;
+            for (size_t k = 0; k < K && k < 8; k++)
+                if (src[k] != nullptr)
+                    acc += cw[c * K + k] * src[k][c];
+            Rt[c] += gt[c] + acc * sigmoidf(acc);
+        }
+    }
+    ctx->v->buffer_unmap(L->ple_conv.buffer);
+    ctx->v->buffer_unmap(L->ple_norm_conv.buffer);
+    ctx->v->buffer_unmap(L->ple_norm_query.buffer);
+    ctx->v->buffer_unmap(L->ple_norm_key.buffer);
+    ctx->v->buffer_unmap(sess->hc_gate);
+    ctx->v->buffer_unmap(sess->hc_xn);
+    ctx->v->buffer_unmap(sess->ple_v);
+    ctx->v->buffer_unmap(sess->ple_k);
+    ctx->v->buffer_unmap(sess->hc_res);
+    return s;
+}
+
+/* What runs before either token mixer: the residual's start at layer 0,
+ * the n-gram stage at its layer, then the mixer into scratch_normed. */
+static enum geist_status mixer_in(struct transformer_layer_forward_ctx *ctx) {
+    struct transformer_layer_weights *L = ctx->L;
+    enum geist_status                 s = ctx->layer_idx == 0 ? hc_init(ctx) : GEIST_OK;
+    if (s == GEIST_OK && ctx->layer_idx == ctx->st->config.ngram_layer)
+        s = ngram_stage(ctx);
+    if (s == GEIST_OK)
+        s = hc_mix(ctx,
+                   &L->hc_norm[0],
+                   &L->hc_down[0],
+                   &L->hc_down_w[0],
+                   &L->hc_inject[0],
+                   &L->hc_inject_w[0],
+                   &L->hc_up[0],
+                   &L->hc_up_w[0],
+                   ctx->sess->scratch_normed);
+    return s;
+}
+
+enum geist_status q4x_attention_block(struct transformer_layer_forward_ctx *ctx) {
+    struct transformer_layer_weights *L = ctx->L;
+    enum geist_status                 s = mixer_in(ctx);
+    ctx->x_prenormed                    = true;
+    /* blk_attention leaves the block's output in scratch_o; its residual
+     * step writes scratch_h_post_attn, which nothing here reads. */
+    if (s == GEIST_OK)
+        s = blk_attention(
+                ctx, &L->q_norm, &L->k_norm, 1.0f / sqrtf((float) ctx->hd), nullptr, false);
+    return s == GEIST_OK ? hc_combine(ctx, ctx->sess->scratch_o) : s;
+}
+
+enum geist_status q4x_deltanet_block(struct transformer_layer_forward_ctx *ctx) {
+    enum geist_status s = mixer_in(ctx);
+    ctx->block_only     = true;
+    if (s == GEIST_OK)
+        s = transformer_layer_run_deltanet_block(ctx);
+    ctx->block_only = false;
+    return s == GEIST_OK ? hc_combine(ctx, ctx->sess->scratch_o) : s;
+}
+
+enum geist_status q4x_ffn_block(struct transformer_layer_forward_ctx *ctx) {
+    struct transformer_layer_weights *L    = ctx->L;
+    struct transformer_arch_session  *sess = ctx->sess;
+    enum geist_status                 s    = hc_mix(ctx,
+                                                    &L->hc_norm[1],
+                                                    &L->hc_down[1],
+                                                    &L->hc_down_w[1],
+                                                    &L->hc_inject[1],
+                                                    &L->hc_inject_w[1],
+                                                    &L->hc_up[1],
+                                                    &L->hc_up_w[1],
+                                                    sess->scratch_pre_ff);
+    ctx->block_only                        = true;
+    if (s == GEIST_OK)
+        s = blk_moe_ffn(ctx);
+    ctx->block_only = false;
+    if (s == GEIST_OK)
+        s = hc_combine(ctx, sess->moe_acc);
+    /* The head mixer is the output norm: the last layer hands the head its
+     * row (config.no_output_norm). */
+    const struct transformer_arch_state *st = ctx->st;
+    if (s == GEIST_OK && (size_t) ctx->layer_idx + 1 == st->n_layers)
+        s = hc_mix(ctx,
+                   &st->hc_head_norm,
+                   &st->hc_head_down,
+                   &st->hc_head_down_w,
+                   nullptr,
+                   nullptr,
+                   &st->hc_head_up,
+                   &st->hc_head_up_w,
+                   ctx->h_out_buf);
+    return s;
+}

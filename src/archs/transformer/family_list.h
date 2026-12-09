@@ -39,6 +39,7 @@
     X(qwen3,      QWEN3,      qwen3,       "qwen3")           \
     X(qwen35,     QWEN35,     qwen35,      "qwen35")          \
     X(qwen35,     QWEN35,     qwen35moe,   "qwen35moe")       \
+    X(qwen35,     QWEN35,     qwen4exp,    "qwen4exp")        \
     X(bitnet,     BITNET,     bitnet_b158, "bitnet-b1.58")    \
     X(bitnet,     BITNET,     bitnet,      "bitnet")          \
     X(qwen3moe,   QWEN3MOE,   qwen3moe,    "qwen3moe")        \

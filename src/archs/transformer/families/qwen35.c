@@ -575,3 +575,366 @@ TRANSFORMER_FAMILY(qwen35moe,
                    /* As qwen3moe: an MoE amplifies KV quantization error (#48, #53). */
                    .kv_auto         = GEIST_KV_F16,
                    .kv_int4_instead = GEIST_KV_F16);
+
+/* ---- qwen4exp (Qwen4-35B-A3B; Qwen3.8-Flash-Next's architecture) ------- */
+/*
+ * The qwen35moe stack with three changes (llama.cpp src/models/qwen4exp.cpp):
+ *
+ *   - hyper-connections: hc residual streams of HIDDEN in place of the
+ *     residual and its pre-norms. Before each block a mixer collapses them
+ *     to one row, x = mean_s(norm_s(R_s) * sigmoid(up(silu(down(.)/hc)))_s),
+ *     the block runs on x, and every stream adds 2*sigmoid(inject_s) times
+ *     its output. A last mixer is the output norm.
+ *   - an n-gram embedding read at one DeltaNet layer (forward/qwen4exp.c).
+ *   - the DeltaNet output gate is sigmoid(z).
+ *
+ * Its attention layers are QSA: a block indexer picks the top 2048 tokens.
+ * At most 2048 visible tokens it picks every one of them, so dense causal
+ * attention computes the same thing; the window is capped there until the
+ * indexer is in. The MTP head and the vision tower are separate
+ * files and are not loaded. CPU backends only for now: the residual, the
+ * n-gram stage and the sigmoid DeltaNet gate run on the host.
+ */
+
+constexpr size_t QWEN4EXP_DENSE_MAX = 2048; /* indexer.top_k: QSA == dense up to here */
+
+/* Element i of a numeric metadata array, any integer type; false if absent. */
+static bool q4x_meta_u64(struct gguf_ctx *g, const char *key, size_t n, uint64_t out[static n]) {
+    uint32_t       vt  = 0;
+    uint64_t       cnt = 0;
+    const uint8_t *p   = nullptr;
+    if (!gguf_get_meta_array_info(g, key, &vt, &cnt, &p) || cnt < n)
+        return false;
+    for (size_t i = 0; i < n; i++) {
+        switch (vt) {
+        case GGUF_META_VT_U32:
+        case GGUF_META_VT_I32: {
+            uint32_t v;
+            memcpy(&v, p + i * 4, 4);
+            out[i] = v;
+            break;
+        }
+        case GGUF_META_VT_U64:
+        case GGUF_META_VT_I64:
+            memcpy(&out[i], p + i * 8, 8);
+            break;
+        default:
+            return false;
+        }
+    }
+    return true;
+}
+
+static void populate_qwen4exp(struct gguf_ctx *gguf, struct transformer_arch_state *st) {
+    populate_q35(gguf, "qwen4exp", st);
+    family_populate_moe(gguf, "qwen4exp", st);
+    st->config.moe_n_shared = gguf_get_tensor(gguf, "blk.0.ffn_gate_inp_shexp.weight") != nullptr;
+    st->config.dn_gate_sigmoid = true;
+    st->config.no_output_norm  = true;
+    uint32_t u                 = 0;
+    if (gguf_get_meta_u32(gguf, "qwen4exp.hyper_connection.count", &u))
+        st->config.hc = u;
+    if (gguf_get_meta_u32(gguf, "qwen4exp.hyper_connection.low_rank", &u))
+        st->config.hc_rank = u;
+
+    /* The n-gram embedding; any key missing leaves ngram_table null and
+     * populate_layers refuses the file. */
+    struct ple_ngram *ng = &st->ngram;
+    uint64_t          layer[1], ngram = 0, per = 0, eos = 0, img = 0, dim = 0, kern = 0;
+    if (!q4x_meta_u64(gguf, "qwen4exp.ple.layers", 1, layer) ||
+        !gguf_get_meta_u32(gguf, "qwen4exp.ple.ngram_size", &u) || (ngram = u) < 2 ||
+        ngram > PLE_NGRAM_MAX || !gguf_get_meta_u32(gguf, "qwen4exp.ple.heads_per_ngram", &u) ||
+        (per = u) == 0 || (ngram - 1) * per > PLE_NGRAM_HEADS_MAX ||
+        !gguf_get_meta_u32(gguf, "qwen4exp.ple.eos_token_id", &u) || (eos = u) > INT32_MAX ||
+        !gguf_get_meta_u32(gguf, "qwen4exp.ple.conv_kernel", &u) || (kern = u) == 0 ||
+        !gguf_get_meta_u32(gguf, "qwen4exp.embedding_length_per_layer_input", &u) || (dim = u) == 0)
+        return;
+    img                = gguf_get_meta_u32(gguf, "qwen4exp.ple.image_token_id", &u) ? u : eos;
+    const size_t heads = (size_t) ((ngram - 1) * per);
+    uint64_t     off[PLE_NGRAM_HEADS_MAX], voc[PLE_NGRAM_HEADS_MAX];
+    if (!q4x_meta_u64(gguf, "qwen4exp.ple.layer_multipliers", (size_t) ngram, ng->mult) ||
+        !q4x_meta_u64(gguf, "qwen4exp.ple.head_offsets", heads, off) ||
+        !q4x_meta_u64(gguf, "qwen4exp.ple.head_vocab_sizes", heads, voc))
+        return;
+    uint64_t rows_needed = 0;
+    for (size_t h = 0; h < heads; h++) {
+        if (voc[h] == 0 || off[h] > INT32_MAX || voc[h] > INT32_MAX - off[h])
+            return;
+        ng->offset[h] = (uint32_t) off[h];
+        ng->vocab[h]  = (uint32_t) voc[h];
+        if (off[h] + voc[h] > rows_needed)
+            rows_needed = off[h] + voc[h];
+    }
+    const struct gguf_tensor_t *t = gguf_get_tensor(gguf, "per_layer_token_embd.weight");
+    if (t == nullptr || t->n_dims != 2 || t->dims[0] != dim || t->dims[1] < rows_needed ||
+        gguf_get_tensor(gguf, "per_layer_token_embd.scale") != nullptr /* FP8: not yet */)
+        return;
+    ng->ngram                    = (size_t) ngram;
+    ng->heads_per_gram           = (size_t) per;
+    ng->eos                      = (int32_t) eos;
+    st->config.ngram_layer       = (int) layer[0];
+    st->config.ngram_head_dim    = (size_t) dim;
+    st->config.ngram_conv_kernel = (size_t) kern;
+    st->config.ngram_image_token = (int32_t) img;
+    st->ngram_table              = t;
+}
+
+static bool populate_layers_qwen4exp(struct transformer_arch_state *st) {
+    const struct geist_arch_config *c = &st->config;
+    if (!family_moe_ok(c) || c->moe_n_shared == 0 || c->hc < 2 || c->hc > 16 || c->hc_rank == 0 ||
+        st->ngram_table == nullptr || c->ngram_layer < 0 ||
+        (size_t) c->ngram_layer >= st->n_layers || st->n_mtp_layers != 0)
+        return false;
+    if (!populate_layers_q35(st, "qwen4exp", "expert_feed_forward_length"))
+        return false;
+    /* ponytail: dense attention stands in for QSA, exact only up to the
+     * indexer's top_k: the model's window is capped there until the
+     * indexer is in. */
+    if (st->max_seq_len > QWEN4EXP_DENSE_MAX)
+        st->max_seq_len = QWEN4EXP_DENSE_MAX;
+    /* The n-gram conv history is kept beside a DeltaNet layer's, as in the
+     * reference, which refuses it elsewhere. */
+    return st->layers[c->ngram_layer].mixer == GEIST_MIXER_DELTANET;
+}
+
+/* One hyper-connection mixer's tensors: blk.N.hc_<which>_{norm,down_inject,up}. */
+[[nodiscard]] static enum geist_status q4x_wire_mixer(struct transformer_arch_state    *st,
+                                                      struct gguf_ctx                  *gguf,
+                                                      struct transformer_layer_weights *L,
+                                                      const char                       *which,
+                                                      size_t                            m) {
+    const size_t hc = st->config.hc, wide = hc * st->d_model, rank = st->config.hc_rank;
+    char         name[64];
+    snprintf(name, sizeof name, "blk.%d.hc_%s_norm.weight", L->layer_idx, which);
+    enum geist_status s = load_layer_norm(st, gguf, L, name, wide, &L->hc_norm[m]);
+    if (s == GEIST_OK) {
+        snprintf(name, sizeof name, "blk.%d.hc_%s_down_inject.weight", L->layer_idx, which);
+        const size_t        rows[2]    = {rank, hc};
+        struct geist_tensor views[2]   = {};
+        struct geist_weight weights[2] = {};
+        s                 = load_layer_row_parts(st, gguf, L, name, 2, wide, rows, views, weights);
+        L->hc_down[m]     = views[0];
+        L->hc_inject[m]   = views[1];
+        L->hc_down_w[m]   = weights[0];
+        L->hc_inject_w[m] = weights[1];
+    }
+    if (s == GEIST_OK) {
+        snprintf(name, sizeof name, "blk.%d.hc_%s_up.weight", L->layer_idx, which);
+        s = load_layer_matrix(st, gguf, L, name, wide, rank, false, &L->hc_up[m], &L->hc_up_w[m]);
+    }
+    return s;
+}
+
+/* A DeltaNet layer's tensors as the qwen4exp converter merges them:
+ * attn_qkv_gate = [qkv | z], ssm_beta_alpha = [beta | alpha]. */
+[[nodiscard]] static enum geist_status q4x_wire_deltanet(struct transformer_arch_state    *st,
+                                                         struct gguf_ctx                  *gguf,
+                                                         struct transformer_layer_weights *L) {
+    const size_t d         = st->d_model;
+    const size_t n_v       = st->config.dn_n_v_heads;
+    const size_t key_dim   = st->config.dn_n_k_heads * st->config.dn_head_k;
+    const size_t value_dim = n_v * st->config.dn_head_v;
+    const size_t conv_dim  = 2 * key_dim + value_dim;
+    char         name[64];
+    snprintf(name, sizeof name, "blk.%d.attn_qkv_gate.weight", L->layer_idx);
+    const size_t        qz_rows[2] = {conv_dim, value_dim};
+    struct geist_tensor qz[2]      = {};
+    struct geist_weight qz_w[2]    = {};
+    enum geist_status   s = load_layer_row_parts(st, gguf, L, name, 2, d, qz_rows, qz, qz_w);
+    if (s != GEIST_OK)
+        return s;
+    L->dn_qkv = qz[0], L->dn_qkv_w = qz_w[0], L->dn_z = qz[1], L->dn_z_w = qz_w[1];
+    snprintf(name, sizeof name, "blk.%d.ssm_beta_alpha.weight", L->layer_idx);
+    const size_t        ba_rows[2] = {n_v, n_v};
+    struct geist_tensor ba[2]      = {};
+    struct geist_weight ba_w[2]    = {};
+    s = load_layer_row_parts(st, gguf, L, name, 2, d, ba_rows, ba, ba_w);
+    if (s != GEIST_OK)
+        return s;
+    L->dn_beta = ba[0], L->dn_beta_w = ba_w[0], L->dn_alpha = ba[1], L->dn_alpha_w = ba_w[1];
+    const struct {
+        const char          *suffix;
+        size_t               n;
+        struct geist_tensor *view;
+    } vecs[] = {
+            {"ssm_conv1d.weight", conv_dim * st->config.dn_conv_kernel, &L->dn_conv},
+            {"ssm_a", n_v, &L->dn_a},
+            {"ssm_dt.bias", n_v, &L->dn_dt_bias},
+            {"ssm_norm.weight", st->config.dn_head_v, &L->dn_norm},
+    };
+    for (size_t i = 0; i < sizeof vecs / sizeof vecs[0] && s == GEIST_OK; i++) {
+        snprintf(name, sizeof name, "blk.%d.%s", L->layer_idx, vecs[i].suffix);
+        s = load_layer_norm(st, gguf, L, name, vecs[i].n, vecs[i].view);
+    }
+    if (s == GEIST_OK) {
+        snprintf(name, sizeof name, "blk.%d.ssm_out.weight", L->layer_idx);
+        s = load_layer_matrix(st, gguf, L, name, d, value_dim, false, &L->dn_out, &L->dn_out_w);
+    }
+    return s;
+}
+
+/* The n-gram layer's stage: blk.N.ple_*. */
+[[nodiscard]] static enum geist_status q4x_wire_ngram(struct transformer_arch_state    *st,
+                                                      struct gguf_ctx                  *gguf,
+                                                      struct transformer_layer_weights *L) {
+    const size_t d = st->d_model, wide = st->config.hc * d;
+    const size_t in = (st->ngram.ngram - 1) * st->ngram.heads_per_gram * st->config.ngram_head_dim;
+    char         name[64];
+    snprintf(name, sizeof name, "blk.%d.ple_key.weight", L->layer_idx);
+    enum geist_status s =
+            load_layer_matrix(st, gguf, L, name, wide, in, false, &L->ple_key, &L->ple_key_w);
+    if (s == GEIST_OK) {
+        snprintf(name, sizeof name, "blk.%d.ple_value.weight", L->layer_idx);
+        s = load_layer_matrix(st, gguf, L, name, d, in, false, &L->ple_value, &L->ple_value_w);
+    }
+    const struct {
+        const char          *suffix;
+        size_t               n;
+        struct geist_tensor *view;
+    } vecs[] = {
+            {"ple_norm_key.weight", wide, &L->ple_norm_key},
+            {"ple_norm_query.weight", wide, &L->ple_norm_query},
+            {"ple_norm_conv.weight", wide, &L->ple_norm_conv},
+            {"ple_conv1d.weight", wide * st->config.ngram_conv_kernel, &L->ple_conv},
+    };
+    for (size_t i = 0; i < sizeof vecs / sizeof vecs[0] && s == GEIST_OK; i++) {
+        snprintf(name, sizeof name, "blk.%d.%s", L->layer_idx, vecs[i].suffix);
+        s = load_layer_norm(st, gguf, L, name, vecs[i].n, vecs[i].view);
+    }
+    return s;
+}
+
+/* The head's mixer, loaded with the last layer (its buffers live as long). */
+[[nodiscard]] static enum geist_status q4x_wire_head(struct transformer_arch_state    *st,
+                                                     struct gguf_ctx                  *gguf,
+                                                     struct transformer_layer_weights *L) {
+    const size_t      wide = st->config.hc * st->d_model, rank = st->config.hc_rank;
+    enum geist_status s =
+            load_layer_norm(st, gguf, L, "output_hc_norm.weight", wide, &st->hc_head_norm);
+    if (s == GEIST_OK)
+        s = load_layer_matrix(st,
+                              gguf,
+                              L,
+                              "output_hc_down.weight",
+                              rank,
+                              wide,
+                              false,
+                              &st->hc_head_down,
+                              &st->hc_head_down_w);
+    if (s == GEIST_OK)
+        s = load_layer_matrix(st,
+                              gguf,
+                              L,
+                              "output_hc_up.weight",
+                              wide,
+                              rank,
+                              false,
+                              &st->hc_head_up,
+                              &st->hc_head_up_w);
+    return s;
+}
+
+[[nodiscard]] static enum geist_status qwen4exp_wire_layer(struct transformer_arch_state    *st,
+                                                           struct gguf_ctx                  *gguf,
+                                                           struct transformer_layer_weights *L) {
+    if (strncmp(st->backend->desc->name, "cpu_", 4) != 0) {
+        geist_backend_set_error(st->backend,
+                                GEIST_E_UNSUPPORTED,
+                                "qwen4exp: runs on a CPU backend only so far, not %s",
+                                st->backend->desc->name);
+        return GEIST_E_UNSUPPORTED;
+    }
+    enum geist_status s = q4x_wire_mixer(st, gguf, L, "attn", 0);
+    if (s == GEIST_OK)
+        s = q4x_wire_mixer(st, gguf, L, "ffn", 1);
+    /* ponytail: the mixers replace attn_norm and ffn_norm, which the
+     * generic loader would otherwise require; nothing reads these views
+     * (the blocks run with block_only / x_prenormed). */
+    L->attn_norm = L->hc_norm[0];
+    L->ffn_norm  = L->hc_norm[1];
+    if (s == GEIST_OK && L->mixer == GEIST_MIXER_DELTANET)
+        s = q4x_wire_deltanet(st, gguf, L);
+    if (s == GEIST_OK && L->mixer != GEIST_MIXER_DELTANET) {
+        char name[64];
+        snprintf(name, sizeof name, "blk.%d.attn_q.weight", L->layer_idx);
+        s = load_layer_matrix(
+                st, gguf, L, name, 2 * L->q_out, st->d_model, false, &L->q_proj, &L->q_proj_w);
+    }
+    if (s == GEIST_OK && L->layer_idx == st->config.ngram_layer)
+        s = q4x_wire_ngram(st, gguf, L);
+    if (s == GEIST_OK && (size_t) L->layer_idx + 1 == st->n_layers)
+        s = q4x_wire_head(st, gguf, L);
+    return s == GEIST_OK ? moe_wire_layer(st, gguf, L, "qwen4exp") : s;
+}
+
+[[nodiscard]] static enum geist_status
+qwen4exp_session_alloc(struct transformer_arch_session *sess) {
+    const struct transformer_arch_state *st = sess->model;
+    struct geist_backend                *be = st->backend;
+    const size_t                         m  = sess->m_max;
+    const size_t                         hc = st->config.hc;
+    const size_t                         d  = st->d_model;
+    const size_t                         in_w =
+            (st->ngram.ngram - 1) * st->ngram.heads_per_gram * st->config.ngram_head_dim;
+    enum geist_status s = qwen35moe_session_alloc(sess);
+    const struct {
+        size_t                floats;
+        struct geist_buffer **out;
+    } bufs[] = {
+            {m * hc * d, &sess->hc_res},
+            {m * hc * d, &sess->hc_xn},
+            {m * hc * d, &sess->hc_gate},
+            {m * st->config.hc_rank, &sess->hc_lo},
+            {m * hc, &sess->hc_inj},
+            {m * in_w, &sess->ple_emb},
+            {m * hc * d, &sess->ple_k},
+            {m * d, &sess->ple_v},
+    };
+    for (size_t i = 0; i < sizeof bufs / sizeof bufs[0] && s == GEIST_OK; i++)
+        s = transformer_scratch_alloc(be, bufs[i].floats * sizeof(float), bufs[i].out);
+    if (s != GEIST_OK)
+        return s;
+    /* ponytail: the conv history is a ring of the last 64 positions, so a
+     * rewind of more than 64 - (kernel - 1) * ngram tokens is refused at the
+     * next step (forward/qwen4exp.c); the DeltaNet-style state snapshot
+     * comes when a caller needs it. */
+    sess->ple_ring_n   = 64;
+    sess->ple_ring     = heap_alloc_array_aligned(float, sess->ple_ring_n * hc * d);
+    sess->ple_ring_pos = heap_alloc_array_aligned(int64_t, sess->ple_ring_n);
+    if (sess->ple_ring == nullptr || sess->ple_ring_pos == nullptr) {
+        geist_backend_set_error(be, GEIST_E_OOM, "qwen4exp: n-gram state alloc failed");
+        return GEIST_E_OOM;
+    }
+    for (size_t i = 0; i < sess->ple_ring_n; i++)
+        sess->ple_ring_pos[i] = -1;
+    return GEIST_OK;
+}
+
+static void qwen4exp_session_free(struct transformer_arch_session *sess) {
+    struct geist_backend *be     = sess->model->backend;
+    struct geist_buffer **bufs[] = {&sess->hc_res,
+                                    &sess->hc_xn,
+                                    &sess->hc_gate,
+                                    &sess->hc_lo,
+                                    &sess->hc_inj,
+                                    &sess->ple_emb,
+                                    &sess->ple_k,
+                                    &sess->ple_v};
+    for (size_t i = 0; i < sizeof bufs / sizeof bufs[0]; i++)
+        transformer_buffer_release(be, bufs[i]);
+    safe_free((void **) &sess->ple_ring);
+    safe_free((void **) &sess->ple_ring_pos);
+    qwen35moe_session_free(sess);
+}
+
+TRANSFORMER_FAMILY(qwen4exp,
+                   populate_qwen4exp,
+                   populate_layers_qwen4exp,
+                   q4x_attention_block,
+                   q4x_ffn_block,
+                   .deltanet_block  = q4x_deltanet_block,
+                   .wire_layer      = qwen4exp_wire_layer,
+                   .session_alloc   = qwen4exp_session_alloc,
+                   .session_free    = qwen4exp_session_free,
+                   .kv_auto         = GEIST_KV_F16,
+                   .kv_int4_instead = GEIST_KV_F16);
