@@ -283,6 +283,7 @@ LIB_SOURCES := \
     src/archs/transformer/forward/layer.c \
     src/archs/transformer/forward/layer_deltanet.c \
     src/archs/transformer/forward/layer_ple.c \
+    src/archs/transformer/forward/ple_ngram.c \
     src/archs/transformer/forward/linear.c \
     src/archs/transformer/forward/profile.c \
     src/archs/transformer/forward/probes.c \
