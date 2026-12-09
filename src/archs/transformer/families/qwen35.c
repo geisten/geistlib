@@ -592,8 +592,9 @@ TRANSFORMER_FAMILY(qwen35moe,
  * At most 2048 visible tokens it picks every one of them, so dense causal
  * attention computes the same thing; the window is capped there until the
  * indexer is in. The MTP head and the vision tower are separate
- * files and are not loaded. CPU backends only for now: the residual, the
- * n-gram stage and the sigmoid DeltaNet gate run on the host.
+ * files and are not loaded. CPU backends and Vulkan (experts split
+ * between the CPU and the card, moe_gpu.c); the residual, the n-gram stage
+ * and the sigmoid DeltaNet gate run on the host for now.
  */
 
 constexpr size_t QWEN4EXP_DENSE_MAX = 2048; /* indexer.top_k: QSA == dense up to here */
@@ -837,10 +838,13 @@ static bool populate_layers_qwen4exp(struct transformer_arch_state *st) {
 [[nodiscard]] static enum geist_status qwen4exp_wire_layer(struct transformer_arch_state    *st,
                                                            struct gguf_ctx                  *gguf,
                                                            struct transformer_layer_weights *L) {
-    if (strncmp(st->backend->desc->name, "cpu_", 4) != 0) {
+    /* ponytail: Metal next; its unified memory gains nothing from the
+     * expert split this port is for. */
+    if (strncmp(st->backend->desc->name, "cpu_", 4) != 0 &&
+        strcmp(st->backend->desc->name, "vulkan") != 0) {
         geist_backend_set_error(st->backend,
                                 GEIST_E_UNSUPPORTED,
-                                "qwen4exp: runs on a CPU backend only so far, not %s",
+                                "qwen4exp: runs on a CPU backend or Vulkan so far, not %s",
                                 st->backend->desc->name);
         return GEIST_E_UNSUPPORTED;
     }
@@ -889,6 +893,7 @@ qwen4exp_session_alloc(struct transformer_arch_session *sess) {
             {m * in_w, &sess->ple_emb},
             {m * hc * d, &sess->ple_k},
             {m * d, &sess->ple_v},
+            {m * d, &sess->block_zero},
     };
     for (size_t i = 0; i < sizeof bufs / sizeof bufs[0] && s == GEIST_OK; i++)
         s = transformer_scratch_alloc(be, bufs[i].floats * sizeof(float), bufs[i].out);
@@ -919,7 +924,8 @@ static void qwen4exp_session_free(struct transformer_arch_session *sess) {
                                     &sess->hc_inj,
                                     &sess->ple_emb,
                                     &sess->ple_k,
-                                    &sess->ple_v};
+                                    &sess->ple_v,
+                                    &sess->block_zero};
     for (size_t i = 0; i < sizeof bufs / sizeof bufs[0]; i++)
         transformer_buffer_release(be, bufs[i]);
     safe_free((void **) &sess->ple_ring);

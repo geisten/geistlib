@@ -223,7 +223,7 @@ struct transformer_layer_weights {
     /* ---- Owning buffer handles, freed by destroy. NULL slots are "not
      * allocated". A BitNet-embedding block loads 20 tensors (7 projections,
      * 13 norms); overflowing this list is a hard load failure. */
-    struct geist_buffer *bufs[32]; /* qwen4exp layer 1: ~27 */
+    struct geist_buffer *bufs[40]; /* qwen4exp layer 1: ~27, ~32 with F32 widening */
     size_t               n_bufs;
 };
 
@@ -508,6 +508,9 @@ struct transformer_arch_session {
      * [m_max, HIDDEN], and its conv history: ple_ring_n rows of
      * hc * HIDDEN, row p % ple_ring_n holding position ple_ring_pos[...]. */
     struct geist_buffer *hc_res, *hc_xn, *hc_gate, *hc_lo, *hc_inj;
+    /* [m_max, HIDDEN] zeros: what a block_only MoE layer's device route
+     * adds its experts to (it writes add + sum). nullptr: no device route. */
+    struct geist_buffer *block_zero;
     struct geist_buffer *ple_emb, *ple_k, *ple_v;
     float               *ple_ring;
     int64_t             *ple_ring_pos;

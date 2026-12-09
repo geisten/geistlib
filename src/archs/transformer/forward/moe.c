@@ -861,9 +861,20 @@ enum geist_status blk_moe_ffn(struct transformer_layer_forward_ctx *ctx) {
     }
     /* #201: a decode step routes and runs its experts on the device; so do
      * the rows of a batched decode (#245). */
-    if (!ctx->block_only && moe_gpu_device(sess, (size_t) ctx->layer_idx, seq, ctx->decode_rows)) {
-        s = moe_gpu_device_ffn(
-                sess, (size_t) ctx->layer_idx, seq, x, sess->scratch_h_post_attn, ctx->h_out_buf);
+    if ((!ctx->block_only || sess->block_zero != nullptr) &&
+        moe_gpu_device(sess, (size_t) ctx->layer_idx, seq, ctx->decode_rows)) {
+        s = ctx->block_only ? moe_gpu_device_ffn(sess,
+                                                 (size_t) ctx->layer_idx,
+                                                 seq,
+                                                 x,
+                                                 sess->block_zero,
+                                                 sess->moe_acc)
+                            : moe_gpu_device_ffn(sess,
+                                                 (size_t) ctx->layer_idx,
+                                                 seq,
+                                                 x,
+                                                 sess->scratch_h_post_attn,
+                                                 ctx->h_out_buf);
         moe_profile_mark(MOE_PROFILE_EXPERTS, &t0);
         return s;
     }
