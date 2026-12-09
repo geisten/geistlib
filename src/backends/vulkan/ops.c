@@ -4632,6 +4632,11 @@ static_assert(sizeof(struct vk_dn_norm_push) == 12 * 4, "deltanet_norm_f32.comp 
     const bool             scan_path = vs->pipes[VK_PIPE_DN_SCAN] != VK_NULL_HANDLE &&
                                        dk <= VK_DN_SCAN_LANES * VK_DN_SCAN_ROWS && dk % 4u == 0u &&
                                        convd % 4u == 0u && oqkv % 4u == 0u;
+    /* Only the scan path's separate norm (deltanet_norm_f32 mode 2) has the
+     * sigmoid gate; deltanet_delta_f32 gates with silu. Nothing ran yet. */
+    if (a->gate_sigmoid && !scan_path) {
+        return GEIST_E_UNSUPPORTED;
+    }
     VkDescriptorBufferInfo brc = bcs, brs = bs;
     uint32_t               orc = 0, ors = 0, rslots = 0;
     if (scan_path && seq > 1 && a->rows_written != nullptr && a->row_conv_state != nullptr &&
@@ -4740,7 +4745,7 @@ static_assert(sizeof(struct vk_dn_norm_push) == 12 * 4, "deltanet_norm_f32.comp 
         if (s != GEIST_OK) {
             return s;
         }
-        np.mode                         = 1;
+        np.mode                         = a->gate_sigmoid ? 2 : 1;
         np.len                          = dv32;
         const struct vk_access nacc1[3] = {vk_acc_tensor(a->qkv, false),
                                            vk_acc_tensor(a->z, true),
@@ -4928,7 +4933,7 @@ vk_deltanet_mix_states(struct geist_backend                 *be,
             return s;
         }
     }
-    np.mode                         = 1;
+    np.mode                         = a->gate_sigmoid ? 2 : 1;
     np.len                          = dv32;
     const struct vk_access nacc1[3] = {vk_acc_tensor(a->qkv, false),
                                        vk_acc_tensor(a->z, true),

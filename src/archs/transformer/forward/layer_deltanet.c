@@ -968,9 +968,7 @@ transformer_layer_run_deltanet_block(struct transformer_layer_forward_ctx *ctx) 
     bool       rows_written = false;
     const bool rows_req     = sess->dn_txn_active && sess->dn_rows_req && seq == sess->dn_txn_k &&
                               sess->dn_row_S_buf != nullptr;
-    /* The backend mixers gate with silu only: a sigmoid gate (qwen4exp)
-     * runs the host oracle. */
-    if (fused != nullptr && fused->deltanet_mix != nullptr && !st->config.dn_gate_sigmoid) {
+    if (fused != nullptr && fused->deltanet_mix != nullptr) {
         struct geist_tensor t_conv_w = view_2d(L->dn_conv.buffer, (int64_t) convd, (int64_t) K);
         struct geist_tensor t_aw     = view_1d(L->dn_a.buffer, (int64_t) n_vh);
         struct geist_tensor t_dtb    = view_1d(L->dn_dt_bias.buffer, (int64_t) n_vh);
@@ -979,23 +977,24 @@ transformer_layer_run_deltanet_block(struct transformer_layer_forward_ctx *ctx) 
                 view_2d(sess->dn_conv_state[ctx->layer_idx], (int64_t) (K - 1), (int64_t) convd);
         struct geist_tensor t_S =
                 view_3d(sess->dn_S[ctx->layer_idx], (int64_t) n_vh, (int64_t) d_k, (int64_t) d_v);
-        struct geist_deltanet_mix_args args = {.qkv         = &t_qkv,
-                                               .z           = &t_z,
-                                               .beta        = &t_b,
-                                               .alpha       = &t_a,
-                                               .conv_w      = &t_conv_w,
-                                               .ssm_a       = &t_aw,
-                                               .dt_bias     = &t_dtb,
-                                               .norm_w      = &t_nrm,
-                                               .conv_state  = &t_cstate,
-                                               .delta_state = &t_S,
-                                               .seq         = seq,
-                                               .n_k_heads   = n_kh,
-                                               .n_v_heads   = n_vh,
-                                               .head_k      = d_k,
-                                               .head_v      = d_v,
-                                               .conv_kernel = K,
-                                               .eps         = eps};
+        struct geist_deltanet_mix_args args = {.gate_sigmoid = st->config.dn_gate_sigmoid,
+                                               .qkv          = &t_qkv,
+                                               .z            = &t_z,
+                                               .beta         = &t_b,
+                                               .alpha        = &t_a,
+                                               .conv_w       = &t_conv_w,
+                                               .ssm_a        = &t_aw,
+                                               .dt_bias      = &t_dtb,
+                                               .norm_w       = &t_nrm,
+                                               .conv_state   = &t_cstate,
+                                               .delta_state  = &t_S,
+                                               .seq          = seq,
+                                               .n_k_heads    = n_kh,
+                                               .n_v_heads    = n_vh,
+                                               .head_k       = d_k,
+                                               .head_v       = d_v,
+                                               .conv_kernel  = K,
+                                               .eps          = eps};
         /* Per-row state slots of a speculative verify (#192). */
         struct geist_tensor t_rc, t_rs;
         if (rows_req) {
@@ -1353,21 +1352,22 @@ transformer_layer_run_deltanet_multi(struct transformer_layer_forward_ctx  *ctx,
                                             .stride = {(int64_t) (d_k * d_v), (int64_t) d_v, 1}};
             cs_p[b] = &cs_t[b], s_p[b] = &s_t[b];
         }
-        struct geist_deltanet_mix_args args = {.qkv         = &t_qkv,
-                                               .z           = &t_z,
-                                               .beta        = &t_b,
-                                               .alpha       = &t_a,
-                                               .conv_w      = &t_conv_w,
-                                               .ssm_a       = &t_aw,
-                                               .dt_bias     = &t_dtb,
-                                               .norm_w      = &t_nrm,
-                                               .seq         = n,
-                                               .n_k_heads   = n_kh,
-                                               .n_v_heads   = n_vh,
-                                               .head_k      = d_k,
-                                               .head_v      = d_v,
-                                               .conv_kernel = K,
-                                               .eps         = ctx->eps};
+        struct geist_deltanet_mix_args args = {.gate_sigmoid = st->config.dn_gate_sigmoid,
+                                               .qkv          = &t_qkv,
+                                               .z            = &t_z,
+                                               .beta         = &t_b,
+                                               .alpha        = &t_a,
+                                               .conv_w       = &t_conv_w,
+                                               .ssm_a        = &t_aw,
+                                               .dt_bias      = &t_dtb,
+                                               .norm_w       = &t_nrm,
+                                               .seq          = n,
+                                               .n_k_heads    = n_kh,
+                                               .n_v_heads    = n_vh,
+                                               .head_k       = d_k,
+                                               .head_v       = d_v,
+                                               .conv_kernel  = K,
+                                               .eps          = ctx->eps};
         const enum geist_status        ms =
                 ok ? fused->deltanet_mix_states(be, n, &args, cs_p, s_p) : GEIST_E_UNSUPPORTED;
         if (ms == GEIST_OK) {
@@ -1401,23 +1401,24 @@ transformer_layer_run_deltanet_multi(struct transformer_layer_forward_ctx  *ctx,
                                    .ndim   = 3,
                                    .shape  = {(int64_t) n_vh, (int64_t) d_k, (int64_t) d_v},
                                    .stride = {(int64_t) (d_k * d_v), (int64_t) d_v, 1}};
-        struct geist_deltanet_mix_args args = {.qkv         = &r_qkv,
-                                               .z           = &r_z,
-                                               .beta        = &r_b,
-                                               .alpha       = &r_a,
-                                               .conv_w      = &t_conv_w,
-                                               .ssm_a       = &t_aw,
-                                               .dt_bias     = &t_dtb,
-                                               .norm_w      = &t_nrm,
-                                               .conv_state  = &t_cstate,
-                                               .delta_state = &t_S,
-                                               .seq         = 1,
-                                               .n_k_heads   = n_kh,
-                                               .n_v_heads   = n_vh,
-                                               .head_k      = d_k,
-                                               .head_v      = d_v,
-                                               .conv_kernel = K,
-                                               .eps         = ctx->eps};
+        struct geist_deltanet_mix_args args = {.gate_sigmoid = st->config.dn_gate_sigmoid,
+                                               .qkv          = &r_qkv,
+                                               .z            = &r_z,
+                                               .beta         = &r_b,
+                                               .alpha        = &r_a,
+                                               .conv_w       = &t_conv_w,
+                                               .ssm_a        = &t_aw,
+                                               .dt_bias      = &t_dtb,
+                                               .norm_w       = &t_nrm,
+                                               .conv_state   = &t_cstate,
+                                               .delta_state  = &t_S,
+                                               .seq          = 1,
+                                               .n_k_heads    = n_kh,
+                                               .n_v_heads    = n_vh,
+                                               .head_k       = d_k,
+                                               .head_v       = d_v,
+                                               .conv_kernel  = K,
+                                               .eps          = ctx->eps};
         s                                   = fused->deltanet_mix(be, &args);
         if (s == GEIST_OK && q->dn_fresh != nullptr)
             q->dn_fresh[ctx->layer_idx] = false;

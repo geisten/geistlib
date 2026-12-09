@@ -38,7 +38,8 @@ struct geom {
     const char *name;
     size_t      nkh, nvh, dk, dv, K, seq;
     double      tol;
-    size_t      seq2; /* rows of the continuation call; 0 = one decode row */
+    size_t      seq2;    /* rows of the continuation call; 0 = one decode row */
+    bool        sigmoid; /* qwen4exp's sigmoid output gate */
 };
 
 static bool make_buf(struct geist_backend  *be,
@@ -79,6 +80,7 @@ static bool run_geom(struct geist_backend *be, const struct geom *g) {
     memcpy(z_ref, z, g->seq * vd * sizeof(float));
     memcpy(cs_ref, cs, cn * sizeof(float));
     memcpy(s_ref, st, sn * sizeof(float));
+    deltanet_ref_gate_sigmoid = g->sigmoid;
     deltanet_mix_ref(g->seq,
                      g->nkh,
                      g->nvh,
@@ -125,24 +127,37 @@ static bool run_geom(struct geist_backend *be, const struct geom *g) {
     struct geist_tensor ts =
             geist_test_tensor_f32(bs, 3, (int64_t) g->nvh, (int64_t) g->dk, (int64_t) g->dv);
 
-    struct geist_deltanet_mix_args args = {.qkv         = &tq,
-                                           .z           = &tz,
-                                           .beta        = &tb,
-                                           .alpha       = &ta,
-                                           .conv_w      = &tw,
-                                           .ssm_a       = &tA,
-                                           .dt_bias     = &td,
-                                           .norm_w      = &tn,
-                                           .conv_state  = &tc,
-                                           .delta_state = &ts,
-                                           .seq         = g->seq,
-                                           .n_k_heads   = g->nkh,
-                                           .n_v_heads   = g->nvh,
-                                           .head_k      = g->dk,
-                                           .head_v      = g->dv,
-                                           .conv_kernel = g->K,
-                                           .eps         = 1e-6f};
+    struct geist_deltanet_mix_args args = {.qkv          = &tq,
+                                           .z            = &tz,
+                                           .beta         = &tb,
+                                           .alpha        = &ta,
+                                           .conv_w       = &tw,
+                                           .ssm_a        = &tA,
+                                           .dt_bias      = &td,
+                                           .norm_w       = &tn,
+                                           .conv_state   = &tc,
+                                           .delta_state  = &ts,
+                                           .seq          = g->seq,
+                                           .n_k_heads    = g->nkh,
+                                           .n_v_heads    = g->nvh,
+                                           .head_k       = g->dk,
+                                           .head_v       = g->dv,
+                                           .conv_kernel  = g->K,
+                                           .eps          = 1e-6f,
+                                           .gate_sigmoid = g->sigmoid};
     const enum geist_status        s    = f->deltanet_mix(be, &args);
+    if (s == GEIST_E_UNSUPPORTED && g->sigmoid) {
+        /* Only the scan path gates with sigmoid; a device without it
+         * (lavapipe's narrow subgroups) leaves the gate to the host. */
+        printf("  %-22s no scan path: sigmoid gate left to the host\n", g->name);
+        struct geist_buffer *bufs[] = {bq, bz, bb, ba, bw, bA, bd, bn, bc, bs};
+        for (size_t i = 0; i < sizeof bufs / sizeof bufs[0]; i++)
+            v->buffer_destroy(be, bufs[i]);
+        float *host[] = {qkv, z, beta, alpha, cw, aw, dt, nw, cs, st, q_ref, z_ref, cs_ref, s_ref};
+        for (size_t i = 0; i < sizeof host / sizeof host[0]; i++)
+            free(host[i]);
+        return true;
+    }
     if (s != GEIST_OK) {
         fprintf(stderr,
                 "FAIL [%s]: prefill dispatch (%d): %s\n",
@@ -319,16 +334,18 @@ int main(void) {
         return GEIST_TEST_FAIL;
     }
     static const struct geom geoms[] = {
-            {"tiny 1:2 odd dv", 1, 2, 7, 12, 4, 4, 2e-5, 0},
-            {"0.8B-like 1:1 128", 4, 4, 128, 128, 4, 13, 1e-4, 0},
-            {"27B-like 1:3 128", 2, 6, 128, 128, 4, 19, 1e-4, 0},
-            {"K=5 window", 1, 3, 16, 16, 5, 7, 2e-5, 0},
-            {"K=2 window", 2, 2, 32, 24, 2, 5, 2e-5, 0},
+            {"tiny 1:2 odd dv", 1, 2, 7, 12, 4, 4, 2e-5, 0, false},
+            {"0.8B-like 1:1 128", 4, 4, 128, 128, 4, 13, 1e-4, 0, false},
+            {"27B-like 1:3 128", 2, 6, 128, 128, 4, 19, 1e-4, 0, false},
+            {"K=5 window", 1, 3, 16, 16, 5, 7, 2e-5, 0, false},
+            {"K=2 window", 2, 2, 32, 24, 2, 5, 2e-5, 0, false},
             /* #467: long prefills and a multi-row continuation */
-            {"0.8B-like long", 4, 8, 128, 128, 4, 200, 2e-4, 77},
-            {"27B-like 1:3 long", 2, 6, 128, 128, 4, 130, 2e-4, 64},
-            {"dv off the col tile", 2, 4, 64, 40, 4, 37, 5e-5, 21},
-            {"dk 256 (delta_f32)", 1, 2, 256, 64, 4, 40, 1e-4, 9},
+            {"0.8B-like long", 4, 8, 128, 128, 4, 200, 2e-4, 77, false},
+            {"27B-like 1:3 long", 2, 6, 128, 128, 4, 130, 2e-4, 64, false},
+            {"dv off the col tile", 2, 4, 64, 40, 4, 37, 5e-5, 21, false},
+            {"dk 256 (delta_f32)", 1, 2, 256, 64, 4, 40, 1e-4, 9, false},
+            /* Qwen4-35B-A3B: 16 k-heads, 32 v-heads, 128 x 128, sigmoid gate */
+            {"qwen4exp sigmoid gate", 2, 4, 128, 128, 4, 37, 2e-4, 5, true},
     };
     bool ok = true;
     for (size_t i = 0; i < sizeof geoms / sizeof geoms[0]; i++) {

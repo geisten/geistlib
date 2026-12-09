@@ -429,6 +429,9 @@ struct geist_deltanet_mix_args {
      * returns GEIST_E_UNSUPPORTED with every state unchanged. */
     struct geist_tensor *conv_state_out;
     struct geist_tensor *delta_state_out;
+    /* The output gate is sigmoid(z) (qwen4exp), not silu(z). A backend
+     * without it returns GEIST_E_UNSUPPORTED with every state unchanged. */
+    bool gate_sigmoid;
 };
 
 /* Arguments for fused->attention_kv_int8 and attention_kv_int4 (the int4

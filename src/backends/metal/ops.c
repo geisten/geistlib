@@ -4488,6 +4488,9 @@ metal_deltanet_mix(struct geist_backend *be, const struct geist_deltanet_mix_arg
         args->norm_w == nullptr || args->conv_state == nullptr || args->delta_state == nullptr) {
         return GEIST_E_INVALID_ARG;
     }
+    if (args->gate_sigmoid) {
+        return GEIST_E_UNSUPPORTED; /* its kernels gate with silu (qwen4exp: host path) */
+    }
     if (args->seq == 0 || args->n_k_heads == 0 || args->n_v_heads == 0 ||
         args->n_v_heads % args->n_k_heads != 0 || args->head_k == 0 || args->head_k > 256 ||
         args->head_v == 0 || args->head_v > 256 || args->conv_kernel < 2) {
@@ -4803,9 +4806,9 @@ metal_deltanet_mix_states(struct geist_backend                 *be,
         return GEIST_E_INVALID_ARG;
     }
     struct metal_state *st = be->state;
-    if (n < 1 || n > MAX_STATES || args->seq != n || args->n_k_heads == 0 || args->n_v_heads == 0 ||
-        args->n_v_heads % args->n_k_heads != 0 || args->head_k == 0 || args->head_k > 128 ||
-        args->head_v == 0 || args->head_v > 256 || args->conv_kernel < 2 ||
+    if (args->gate_sigmoid || n < 1 || n > MAX_STATES || args->seq != n || args->n_k_heads == 0 ||
+        args->n_v_heads == 0 || args->n_v_heads % args->n_k_heads != 0 || args->head_k == 0 ||
+        args->head_k > 128 || args->head_v == 0 || args->head_v > 256 || args->conv_kernel < 2 ||
         st->dn_dec_qk_b_pipeline == nullptr || st->dn_dec_v_b_pipeline == nullptr) {
         return GEIST_E_UNSUPPORTED;
     }
