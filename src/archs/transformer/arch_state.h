@@ -223,7 +223,7 @@ struct transformer_layer_weights {
     /* ---- Owning buffer handles, freed by destroy. NULL slots are "not
      * allocated". A BitNet-embedding block loads 20 tensors (7 projections,
      * 13 norms); overflowing this list is a hard load failure. */
-    struct geist_buffer *bufs[24];
+    struct geist_buffer *bufs[32]; /* qwen4exp layer 1: ~27 */
     size_t               n_bufs;
 };
 
