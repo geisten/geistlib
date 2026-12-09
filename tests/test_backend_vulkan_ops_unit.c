@@ -793,6 +793,91 @@ static void test_attention_f16(size_t      n_q,
     free(got);
 }
 
+/* qwen4exp's hyper-connection ops against their definitions in double. */
+static void test_hc(size_t m, size_t hc, size_t d) {
+    const struct geist_backend_fused *f    = g_be->desc->fused;
+    const size_t                      w    = hc * d;
+    float                            *x    = geist_test_fill(m * w, 0.31f, 0.2f, 2.0f, 0.0f);
+    float                            *g    = geist_test_fill(w, 0.17f, 0.9f, 0.4f, 0.0f);
+    float                            *gate = geist_test_fill(m * w, 0.23f, 0.1f, 3.0f, 0.0f);
+    float                            *o    = geist_test_fill(m * d, 0.41f, 0.0f, 1.5f, 0.0f);
+    float                            *inj  = geist_test_fill(m * hc, 0.53f, 0.0f, 4.0f, 0.0f);
+    float                            *r0   = geist_test_fill(m * w, 0.11f, 0.3f, 1.0f, 0.0f);
+    float               *ref = malloc(m * w * sizeof(float)), *got = malloc(m * w * sizeof(float));
+    struct geist_buffer *bx = dev_buf(x, m * w), *bg = dev_buf(g, w), *by = dev_buf(nullptr, m * w);
+    struct geist_buffer *bgt = dev_buf(gate, m * w), *bo = dev_buf(o, m * d);
+    struct geist_buffer *bi = dev_buf(inj, m * hc), *br = dev_buf(r0, m * w);
+    check(bx && bg && by && bgt && bo && bi && br, "hc buffers");
+    check(f->grouped_rmsnorm && f->hc_collapse && f->hc_scatter, "hc entries");
+    struct geist_tensor tx  = geist_test_tensor_f32(bx, 2, (int64_t) m, (int64_t) w, 0);
+    struct geist_tensor tg  = geist_test_tensor_f32(bg, 1, (int64_t) w, 0, 0);
+    struct geist_tensor ty  = geist_test_tensor_f32(by, 2, (int64_t) m, (int64_t) w, 0);
+    struct geist_tensor tgt = geist_test_tensor_f32(bgt, 2, (int64_t) m, (int64_t) w, 0);
+    struct geist_tensor to  = geist_test_tensor_f32(bo, 2, (int64_t) m, (int64_t) d, 0);
+    struct geist_tensor ti  = geist_test_tensor_f32(bi, 2, (int64_t) m, (int64_t) hc, 0);
+    struct geist_tensor tr  = geist_test_tensor_f32(br, 2, (int64_t) m, (int64_t) w, 0);
+
+    /* grouped_rmsnorm */
+    for (size_t v = 0; v < m * hc; v++) {
+        double ss = 0.0;
+        for (size_t j = 0; j < d; j++)
+            ss += (double) x[v * d + j] * x[v * d + j];
+        const double inv = 1.0 / sqrt(ss / (double) d + 1e-6);
+        for (size_t j = 0; j < d; j++)
+            ref[v * d + j] = (float) (x[v * d + j] * inv * g[(v % hc) * d + j]);
+    }
+    check(f->grouped_rmsnorm(g_be, hc, 1e-6f, &tx, &tg, &ty) == GEIST_OK,
+          "grouped_rmsnorm dispatch");
+    check(download(by, got, m * w), "grouped_rmsnorm download");
+    double e = geist_test_max_abs(m * w, got, ref);
+    printf("  grouped_rmsnorm %zux%zux%zu max_abs %.2e\n", m, hc, d, e);
+    check(e < 1e-5, "grouped_rmsnorm");
+
+    /* hc_collapse: x, gate -> y [m, d] (in by's first m*d floats) */
+    for (size_t t = 0; t < m; t++)
+        for (size_t c = 0; c < d; c++) {
+            double acc = 0.0;
+            for (size_t k = 0; k < hc; k++) {
+                const size_t i = t * w + k * d + c;
+                acc += x[i] / (1.0 + exp(-(double) gate[i]));
+            }
+            ref[t * d + c] = (float) (acc / (double) hc);
+        }
+    struct geist_tensor tyd = geist_test_tensor_f32(by, 2, (int64_t) m, (int64_t) d, 0);
+    check(f->hc_collapse(g_be, hc, &tx, &tgt, &tyd) == GEIST_OK, "hc_collapse dispatch");
+    check(download(by, got, m * d), "hc_collapse download");
+    e = geist_test_max_abs(m * d, got, ref);
+    printf("  hc_collapse     %zux%zux%zu max_abs %.2e\n", m, hc, d, e);
+    check(e < 1e-5, "hc_collapse");
+
+    /* hc_scatter, accumulating with inj, then initializing without */
+    for (size_t t = 0; t < m; t++)
+        for (size_t k = 0; k < hc; k++)
+            for (size_t c = 0; c < d; c++) {
+                const double wt        = 2.0 / (1.0 + exp(-0.25 * inj[t * hc + k]));
+                ref[t * w + k * d + c] = (float) (r0[t * w + k * d + c] + wt * o[t * d + c]);
+            }
+    check(f->hc_scatter(g_be, hc, 0.25f, true, &ti, &to, &tr) == GEIST_OK, "hc_scatter dispatch");
+    check(download(br, got, m * w), "hc_scatter download");
+    e = geist_test_max_abs(m * w, got, ref);
+    printf("  hc_scatter      %zux%zux%zu max_abs %.2e\n", m, hc, d, e);
+    check(e < 1e-5, "hc_scatter");
+    for (size_t t = 0; t < m; t++)
+        for (size_t k = 0; k < hc; k++)
+            for (size_t c = 0; c < d; c++)
+                ref[t * w + k * d + c] = o[t * d + c];
+    check(f->hc_scatter(g_be, hc, 0.0f, false, nullptr, &to, &tr) == GEIST_OK, "hc_scatter init");
+    check(download(br, got, m * w), "hc_scatter init download");
+    check(geist_test_max_abs(m * w, got, ref) == 0.0, "hc_scatter init is a copy");
+
+    struct geist_buffer *all[] = {bx, bg, by, bgt, bo, bi, br};
+    for (size_t i = 0; i < sizeof all / sizeof all[0]; i++)
+        g_be->desc->vtbl->buffer_destroy(g_be, all[i]);
+    float *frees[] = {x, g, gate, o, inj, r0, ref, got};
+    for (size_t i = 0; i < sizeof frees / sizeof frees[0]; i++)
+        free(frees[i]);
+}
+
 int main(void) {
     enum geist_status s = geist_backend_create("vulkan", nullptr, nullptr, &g_be);
     if (s == GEIST_E_NOT_FOUND || s == GEIST_E_UNSUPPORTED) {
@@ -822,6 +907,9 @@ int main(void) {
     test_elementwise(7, 129);
     test_rmsnorm(3, 2048);
     test_rmsnorm(1, 1000);
+    test_hc(1, 4, 2048); /* Qwen4-35B-A3B decode */
+    test_hc(5, 4, 2048);
+    test_hc(3, 2, 300);
     /* OLMoE decode (16x128 MHA, whole-row norms upstream), Llama GQA prefill,
      * Qwen3 with per-head norms, a partial rotation, hd 512, F32 caches */
     test_rope_append(1, 16, 16, 128, 128, 37, false, true);

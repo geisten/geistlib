@@ -6,8 +6,9 @@
  * The residual R [seq, hc, HIDDEN] lives in sess->hc_res for one pass over
  * the layers; h_in / h_out carry nothing between layers except the
  * embedding into layer 0 and the head mixer's row out of the last one.
- * Everything here runs on the host (CPU backends, which map buffers in
- * place); the projections go through the backend's kernels.
+ * The hyper-connection steps run as the backend's fusions where it has
+ * them (Vulkan), else on the host over mapped buffers; the n-gram stage
+ * runs on the host; the projections go through the backend's kernels.
  *
  * Same math as llama.cpp src/models/qwen4exp.cpp (build_hc_mix,
  * build_hc_combine, build_ple).
@@ -47,9 +48,134 @@ static float *map_f(struct transformer_layer_forward_ctx *ctx, struct geist_buff
     return (float *) ctx->v->buffer_map(b);
 }
 
+/* The three hyper-connection steps: the backend's fusion where it has one
+ * (fused->grouped_rmsnorm, hc_collapse, hc_scatter: Vulkan), else these
+ * host loops over mapped buffers, the same definitions. */
+
+static enum geist_status hc_norm(struct transformer_layer_forward_ctx *ctx,
+                                 size_t                                rows,
+                                 struct geist_buffer                  *x,
+                                 const struct geist_tensor            *w,
+                                 struct geist_buffer                  *y) {
+    const size_t                      hc = ctx->st->config.hc, d = ctx->st->d_model;
+    const struct geist_backend_fused *f = ctx->fused;
+    if (f != nullptr && f->grouped_rmsnorm != nullptr) {
+        const struct geist_tensor tx = view_2d(x, (int64_t) rows, (int64_t) (hc * d));
+        struct geist_tensor       ty = view_2d(y, (int64_t) rows, (int64_t) (hc * d));
+        const enum geist_status   s  = f->grouped_rmsnorm(ctx->be, hc, ctx->eps, &tx, w, &ty);
+        if (s != GEIST_E_UNSUPPORTED)
+            return s;
+    }
+    const float *xp = map_f(ctx, x), *g = map_f(ctx, w->buffer);
+    float       *yp = map_f(ctx, y);
+    if (xp == nullptr || g == nullptr || yp == nullptr)
+        return GEIST_E_BACKEND;
+    for (size_t t = 0; t < rows; t++)
+        grouped_norm(hc, d, ctx->eps, xp + t * hc * d, g, yp + t * hc * d);
+    ctx->v->buffer_unmap(y);
+    ctx->v->buffer_unmap(w->buffer);
+    ctx->v->buffer_unmap(x);
+    return GEIST_OK;
+}
+
+/* out[t, c] = (1/hc) sum_s x[t, s, c] * sigmoid(gate[t, s, c]). */
+static enum geist_status hc_collapse(struct transformer_layer_forward_ctx *ctx,
+                                     struct geist_buffer                  *x,
+                                     struct geist_buffer                  *gate,
+                                     struct geist_buffer                  *out) {
+    const size_t                      hc = ctx->st->config.hc, d = ctx->st->d_model;
+    const size_t                      seq = ctx->seq;
+    const struct geist_backend_fused *f   = ctx->fused;
+    if (f != nullptr && f->hc_collapse != nullptr) {
+        const struct geist_tensor tx = view_2d(x, (int64_t) seq, (int64_t) (hc * d));
+        const struct geist_tensor tg = view_2d(gate, (int64_t) seq, (int64_t) (hc * d));
+        struct geist_tensor       ty = view_2d(out, (int64_t) seq, (int64_t) d);
+        const enum geist_status   s  = f->hc_collapse(ctx->be, hc, &tx, &tg, &ty);
+        if (s != GEIST_E_UNSUPPORTED)
+            return s;
+    }
+    const float *gp = map_f(ctx, gate), *xp = map_f(ctx, x);
+    float       *y = map_f(ctx, out);
+    if (gp == nullptr || xp == nullptr || y == nullptr)
+        return GEIST_E_BACKEND;
+    for (size_t t = 0; t < seq; t++)
+        for (size_t c = 0; c < d; c++) {
+            float acc = 0.0f;
+            for (size_t k = 0; k < hc; k++)
+                acc += xp[(t * hc + k) * d + c] * sigmoidf(gp[(t * hc + k) * d + c]);
+            y[t * d + c] = acc / (float) hc;
+        }
+    ctx->v->buffer_unmap(out);
+    ctx->v->buffer_unmap(x);
+    ctx->v->buffer_unmap(gate);
+    return GEIST_OK;
+}
+
+/* R[t, s, :] = (accumulate ? R[t, s, :] : 0) + w * o[t, :], w = 2 *
+ * sigmoid(inj[t, s] / hc), or 1 without inj. */
+static enum geist_status hc_scatter(struct transformer_layer_forward_ctx *ctx,
+                                    bool                                  accumulate,
+                                    struct geist_buffer                  *inj,
+                                    struct geist_buffer                  *o_buf) {
+    struct transformer_arch_session  *sess = ctx->sess;
+    const size_t                      hc = ctx->st->config.hc, d = ctx->st->d_model;
+    const size_t                      seq = ctx->seq;
+    const float                       sc  = 1.0f / (float) hc;
+    const struct geist_backend_fused *f   = ctx->fused;
+    if (f != nullptr && f->hc_scatter != nullptr) {
+        const struct geist_tensor ti = view_2d(inj, (int64_t) seq, (int64_t) hc);
+        const struct geist_tensor to = view_2d(o_buf, (int64_t) seq, (int64_t) d);
+        struct geist_tensor       tr = view_2d(sess->hc_res, (int64_t) seq, (int64_t) (hc * d));
+        const enum geist_status   s  = f->hc_scatter(
+                ctx->be, hc, sc, accumulate, inj != nullptr ? &ti : nullptr, &to, &tr);
+        if (s != GEIST_E_UNSUPPORTED)
+            return s;
+    }
+    float       *R  = map_f(ctx, sess->hc_res);
+    const float *ip = inj != nullptr ? map_f(ctx, inj) : nullptr;
+    const float *o  = map_f(ctx, o_buf);
+    if (R == nullptr || (inj != nullptr && ip == nullptr) || o == nullptr)
+        return GEIST_E_BACKEND;
+    for (size_t t = 0; t < seq; t++)
+        for (size_t k = 0; k < hc; k++) {
+            const float w  = ip != nullptr ? 2.0f * sigmoidf(sc * ip[t * hc + k]) : 1.0f;
+            float      *rt = R + (t * hc + k) * d;
+            for (size_t c = 0; c < d; c++)
+                rt[c] = (accumulate ? rt[c] : 0.0f) + w * o[t * d + c];
+        }
+    ctx->v->buffer_unmap(o_buf);
+    if (inj != nullptr)
+        ctx->v->buffer_unmap(inj);
+    ctx->v->buffer_unmap(sess->hc_res);
+    return GEIST_OK;
+}
+
+/* lo = silu(lo / hc), on the backend's scale_f32 and silu where it has them. */
+static enum geist_status hc_lo_act(struct transformer_layer_forward_ctx *ctx) {
+    struct geist_buffer                   *lo = ctx->sess->hc_lo;
+    const size_t                           n  = ctx->seq * ctx->st->config.hc_rank;
+    const float                            sc = 1.0f / (float) ctx->st->config.hc;
+    const struct geist_backend_primitives *p  = ctx->prims;
+    if (p->scale_f32 != nullptr && p->silu != nullptr) {
+        struct geist_tensor     t = view_1d(lo, (int64_t) n);
+        const enum geist_status s = p->scale_f32(ctx->be, &t, sc, &t);
+        return s == GEIST_OK ? p->silu(ctx->be, &t, &t) : s;
+    }
+    float *l = map_f(ctx, lo);
+    if (l == nullptr)
+        return GEIST_E_BACKEND;
+    for (size_t i = 0; i < n; i++) {
+        const float v = l[i] * sc;
+        l[i]          = v * sigmoidf(v);
+    }
+    ctx->v->buffer_unmap(lo);
+    return GEIST_OK;
+}
+
 /* The mixer before a block (or the head's, inject == nullptr): out[t, :] =
  * mean_s(xn_s * sigmoid(gate_s)) with xn = grouped_norm(R), gate =
- * up(silu(down(xn) / hc)); hc_inj[t, s] = inject(xn)[s] / hc. */
+ * up(silu(down(xn) / hc)); hc_inj = inject(xn), scaled by 1/hc where
+ * hc_scatter reads it. */
 static enum geist_status hc_mix(struct transformer_layer_forward_ctx *ctx,
                                 const struct geist_tensor            *norm,
                                 const struct geist_tensor            *down,
@@ -59,105 +185,28 @@ static enum geist_status hc_mix(struct transformer_layer_forward_ctx *ctx,
                                 const struct geist_tensor            *up,
                                 const struct geist_weight            *up_w,
                                 struct geist_buffer                  *out) {
-    struct transformer_arch_session     *sess = ctx->sess;
-    const struct transformer_arch_state *st   = ctx->st;
-    const size_t hc = st->config.hc, d = st->d_model, wide = hc * d, rank = st->config.hc_rank;
-    const size_t seq    = ctx->seq;
-    const float  inv_hc = 1.0f / (float) hc;
-
-    const float *R  = map_f(ctx, sess->hc_res);
-    float       *xn = map_f(ctx, sess->hc_xn);
-    const float *g  = map_f(ctx, norm->buffer);
-    if (R == nullptr || xn == nullptr || g == nullptr)
-        return GEIST_E_BACKEND;
-    for (size_t t = 0; t < seq; t++)
-        grouped_norm(hc, d, ctx->eps, R + t * wide, g, xn + t * wide);
-    ctx->v->buffer_unmap(norm->buffer);
-    ctx->v->buffer_unmap(sess->hc_xn);
-    ctx->v->buffer_unmap(sess->hc_res);
-
-    enum geist_status s = blk_linear(ctx, sess->hc_xn, down, down_w, sess->hc_lo);
+    struct transformer_arch_session *sess = ctx->sess;
+    enum geist_status                s    = hc_norm(ctx, ctx->seq, sess->hc_res, norm, sess->hc_xn);
+    if (s == GEIST_OK)
+        s = blk_linear(ctx, sess->hc_xn, down, down_w, sess->hc_lo);
     if (s == GEIST_OK && inject != nullptr)
         s = blk_linear(ctx, sess->hc_xn, inject, inject_w, sess->hc_inj);
-    if (s != GEIST_OK)
-        return s;
-    float *lo = map_f(ctx, sess->hc_lo);
-    if (lo == nullptr)
-        return GEIST_E_BACKEND;
-    for (size_t i = 0; i < seq * rank; i++) {
-        const float v = lo[i] * inv_hc;
-        lo[i]         = v * sigmoidf(v);
-    }
-    ctx->v->buffer_unmap(sess->hc_lo);
-    if (inject != nullptr) {
-        float *inj = map_f(ctx, sess->hc_inj);
-        if (inj == nullptr)
-            return GEIST_E_BACKEND;
-        for (size_t i = 0; i < seq * hc; i++)
-            inj[i] *= inv_hc;
-        ctx->v->buffer_unmap(sess->hc_inj);
-    }
-    s = blk_linear(ctx, sess->hc_lo, up, up_w, sess->hc_gate);
-    if (s != GEIST_OK)
-        return s;
-
-    const float *gate = map_f(ctx, sess->hc_gate);
-    const float *x2   = map_f(ctx, sess->hc_xn);
-    float       *y    = map_f(ctx, out);
-    if (gate == nullptr || x2 == nullptr || y == nullptr)
-        return GEIST_E_BACKEND;
-    for (size_t t = 0; t < seq; t++) {
-        float *yt = y + t * d;
-        for (size_t c = 0; c < d; c++) {
-            float acc = 0.0f;
-            for (size_t k = 0; k < hc; k++)
-                acc += x2[t * wide + k * d + c] * sigmoidf(gate[t * wide + k * d + c]);
-            yt[c] = acc * inv_hc;
-        }
-    }
-    ctx->v->buffer_unmap(out);
-    ctx->v->buffer_unmap(sess->hc_xn);
-    ctx->v->buffer_unmap(sess->hc_gate);
-    return GEIST_OK;
+    if (s == GEIST_OK)
+        s = hc_lo_act(ctx);
+    if (s == GEIST_OK)
+        s = blk_linear(ctx, sess->hc_lo, up, up_w, sess->hc_gate);
+    return s == GEIST_OK ? hc_collapse(ctx, sess->hc_xn, sess->hc_gate, out) : s;
 }
 
-/* R[t, s, :] += 2 * sigmoid(hc_inj[t, s]) * o[t, :]. */
+/* Every stream adds the block's output by its scatter weight. */
 static enum geist_status hc_combine(struct transformer_layer_forward_ctx *ctx,
                                     struct geist_buffer                  *o_buf) {
-    struct transformer_arch_session *sess = ctx->sess;
-    const size_t                     hc = ctx->st->config.hc, d = ctx->st->d_model;
-    float                           *R   = map_f(ctx, sess->hc_res);
-    const float                     *inj = map_f(ctx, sess->hc_inj);
-    const float                     *o   = map_f(ctx, o_buf);
-    if (R == nullptr || inj == nullptr || o == nullptr)
-        return GEIST_E_BACKEND;
-    for (size_t t = 0; t < ctx->seq; t++) {
-        for (size_t k = 0; k < hc; k++) {
-            const float w  = 2.0f * sigmoidf(inj[t * hc + k]);
-            float      *rt = R + (t * hc + k) * d;
-            for (size_t c = 0; c < d; c++)
-                rt[c] += w * o[t * d + c];
-        }
-    }
-    ctx->v->buffer_unmap(o_buf);
-    ctx->v->buffer_unmap(sess->hc_inj);
-    ctx->v->buffer_unmap(sess->hc_res);
-    return GEIST_OK;
+    return hc_scatter(ctx, true, ctx->sess->hc_inj, o_buf);
 }
 
 /* Layer 0: every stream starts as the embedding. */
 static enum geist_status hc_init(struct transformer_layer_forward_ctx *ctx) {
-    const size_t hc = ctx->st->config.hc, d = ctx->st->d_model;
-    float       *R = map_f(ctx, ctx->sess->hc_res);
-    const float *h = map_f(ctx, ctx->h_in_buf);
-    if (R == nullptr || h == nullptr)
-        return GEIST_E_BACKEND;
-    for (size_t t = 0; t < ctx->seq; t++)
-        for (size_t k = 0; k < hc; k++)
-            memcpy(R + (t * hc + k) * d, h + t * d, d * sizeof(float));
-    ctx->v->buffer_unmap(ctx->h_in_buf);
-    ctx->v->buffer_unmap(ctx->sess->hc_res);
-    return GEIST_OK;
+    return hc_scatter(ctx, false, nullptr, ctx->h_in_buf);
 }
 
 /* The n-gram rows of the chunk, gathered and dequantized into ple_emb

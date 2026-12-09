@@ -1,0 +1,36 @@
+#version 450
+
+/* qwen4exp's hyper-connection mix (fused->hc_collapse): the mean of the
+ * hc gated streams,
+ *   y[t, c] = (1/hc) sum_s x[t, s*d + c] * sigmoid(gate[t, s*d + c])
+ * in stream order. One invocation per output element. */
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer X { float x[]; };
+layout(set = 0, binding = 1) readonly buffer G { float g[]; };
+layout(set = 0, binding = 2) writeonly buffer Y { float y[]; };
+
+layout(push_constant) uniform Push {
+    uint n; /* m * d */
+    uint d;
+    uint hc;
+    uint x_offset;
+    uint g_offset;
+    uint y_offset;
+} pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.n) {
+        return;
+    }
+    uint t = i / pc.d, c = i % pc.d;
+    uint b = t * pc.hc * pc.d + c;
+    float acc = 0.0;
+    for (uint s = 0; s < pc.hc; s++) {
+        float gv = g[pc.g_offset + b + s * pc.d];
+        acc += x[pc.x_offset + b + s * pc.d] * (1.0 / (1.0 + exp(-gv)));
+    }
+    y[pc.y_offset + i] = acc / float(pc.hc);
+}

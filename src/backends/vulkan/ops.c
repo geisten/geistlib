@@ -1384,6 +1384,116 @@ vk_silu(struct geist_backend *be, const struct geist_tensor *x, struct geist_ten
     return vk_ew3_cpu(be, EW3_SIGMOID_MUL, x, gate, y, "sigmoid_mul");
 }
 
+/* ---- qwen4exp hyper-connections (fused->grouped_rmsnorm, hc_collapse,
+ * hc_scatter). Contiguous F32 rows only; anything else is UNSUPPORTED with
+ * nothing dispatched, and the architecture runs its host path. */
+
+/* t's element count when it is one dense run of floats, else 0. */
+static size_t vk_dense_n(const struct geist_tensor *t) {
+    size_t rows = 0, cols = 0, stride = 0;
+    return t != nullptr && t->dtype == GEIST_DTYPE_F32 && vk_t_geom(t, &rows, &cols, &stride) &&
+                           (stride == cols || rows == 1)
+                   ? vk_t_n(t)
+                   : 0;
+}
+
+[[nodiscard]] static enum geist_status vk_grouped_rmsnorm(struct geist_backend      *be,
+                                                          size_t                     groups,
+                                                          float                      eps,
+                                                          const struct geist_tensor *x,
+                                                          const struct geist_tensor *w,
+                                                          struct geist_tensor       *y) {
+    const size_t n = vk_dense_n(x), nw = vk_dense_n(w);
+    if (groups == 0 || n == 0 || nw == 0 || nw % groups != 0 || n % nw != 0 || vk_dense_n(y) != n) {
+        return GEIST_E_UNSUPPORTED;
+    }
+    VkDescriptorBufferInfo bi[3];
+    uint32_t               off[3];
+    if (!vk_tensor_gpu(x, &bi[0], &off[0]) || !vk_tensor_gpu(w, &bi[1], &off[1]) ||
+        !vk_tensor_gpu(y, &bi[2], &off[2])) {
+        return GEIST_E_UNSUPPORTED;
+    }
+    struct {
+        uint32_t vecs, feat, groups, x, w, y;
+        float    eps;
+    } push = {0, 0, 0, off[0], off[1], off[2], eps};
+    if (vk_ckd_u32(n / (nw / groups), &push.vecs) || vk_ckd_u32(nw / groups, &push.feat) ||
+        vk_ckd_u32(groups, &push.groups) || push.vecs > 65535u) {
+        return GEIST_E_UNSUPPORTED;
+    }
+    const struct vk_access acc[3] = {
+            vk_acc_tensor(x, false), vk_acc_tensor(w, false), vk_acc_tensor(y, true)};
+    return vk_seq_dispatch_acc(be, VK_PIPE_HC_NORM, bi, acc, &push, sizeof(push), push.vecs, 1, 1);
+}
+
+[[nodiscard]] static enum geist_status vk_hc_collapse(struct geist_backend      *be,
+                                                      size_t                     hc,
+                                                      const struct geist_tensor *x,
+                                                      const struct geist_tensor *gate,
+                                                      struct geist_tensor       *y) {
+    const size_t n = vk_dense_n(y), nx = vk_dense_n(x);
+    const size_t d = y != nullptr && y->ndim > 0 ? (size_t) y->shape[y->ndim - 1] : 0;
+    if (hc == 0 || n == 0 || d == 0 || nx != n * hc || vk_dense_n(gate) != nx) {
+        return GEIST_E_UNSUPPORTED;
+    }
+    VkDescriptorBufferInfo bi[3];
+    uint32_t               off[3];
+    if (!vk_tensor_gpu(x, &bi[0], &off[0]) || !vk_tensor_gpu(gate, &bi[1], &off[1]) ||
+        !vk_tensor_gpu(y, &bi[2], &off[2])) {
+        return GEIST_E_UNSUPPORTED;
+    }
+    uint32_t push[6] = {0, 0, 0, off[0], off[1], off[2]};
+    if (vk_ckd_u32(n, &push[0]) || vk_ckd_u32(d, &push[1]) || vk_ckd_u32(hc, &push[2])) {
+        return GEIST_E_UNSUPPORTED;
+    }
+    const struct vk_access acc[3] = {
+            vk_acc_tensor(x, false), vk_acc_tensor(gate, false), vk_acc_tensor(y, true)};
+    return vk_seq_dispatch_acc(
+            be, VK_PIPE_HC_COLLAPSE, bi, acc, push, sizeof(push), vk_groups(push[0]), 1, 1);
+}
+
+[[nodiscard]] static enum geist_status vk_hc_scatter(struct geist_backend      *be,
+                                                     size_t                     hc,
+                                                     float                      scale,
+                                                     bool                       accumulate,
+                                                     const struct geist_tensor *inj,
+                                                     const struct geist_tensor *o,
+                                                     struct geist_tensor       *r) {
+    const size_t n = vk_dense_n(r), no = vk_dense_n(o);
+    const size_t d = o != nullptr && o->ndim > 0 ? (size_t) o->shape[o->ndim - 1] : 0;
+    if (hc == 0 || n == 0 || d == 0 || n != no * hc ||
+        (inj != nullptr && vk_dense_n(inj) != no / d * hc)) {
+        return GEIST_E_UNSUPPORTED;
+    }
+    /* No inj: o stands in at binding 0, unread (flag bit 1 clear). */
+    const struct geist_tensor *ib = inj != nullptr ? inj : o;
+    VkDescriptorBufferInfo     bi[3];
+    uint32_t                   off[3];
+    if (!vk_tensor_gpu(ib, &bi[0], &off[0]) || !vk_tensor_gpu(o, &bi[1], &off[1]) ||
+        !vk_tensor_gpu(r, &bi[2], &off[2])) {
+        return GEIST_E_UNSUPPORTED;
+    }
+    struct {
+        uint32_t n, d, hc, inj, o, r;
+        float    scale;
+        uint32_t flags;
+    } push = {0,
+              0,
+              0,
+              off[0],
+              off[1],
+              off[2],
+              scale,
+              (accumulate ? 1u : 0u) | (inj != nullptr ? 2u : 0u)};
+    if (vk_ckd_u32(n, &push.n) || vk_ckd_u32(d, &push.d) || vk_ckd_u32(hc, &push.hc)) {
+        return GEIST_E_UNSUPPORTED;
+    }
+    const struct vk_access acc[3] = {
+            vk_acc_tensor(ib, false), vk_acc_tensor(o, false), vk_acc_tensor(r, true)};
+    return vk_seq_dispatch_acc(
+            be, VK_PIPE_HC_SCATTER, bi, acc, &push, sizeof(push), vk_groups(push.n), 1, 1);
+}
+
 /* qwen35's joint [query | gate] projection split on the device. UNSUPPORTED
  * (nothing dispatched) leaves the architecture's mapped host gather. */
 [[nodiscard]] static enum geist_status vk_attn_qgate_split(struct geist_backend      *be,
@@ -5144,6 +5254,9 @@ static const struct geist_backend_fused vk_fused = {
         .stage_weights           = vk_stage_weights,
         .attn_qgate_split        = vk_fb_attn_qgate_split,
         .sigmoid_mul             = vk_sigmoid_mul,
+        .grouped_rmsnorm         = vk_grouped_rmsnorm,
+        .hc_collapse             = vk_hc_collapse,
+        .hc_scatter              = vk_hc_scatter,
         .silu_mul                = vk_silu_mul,
         .bitnet_act_quant        = vk_bitnet_act_quant,
         .hadamard_rotate         = vk_hadamard_rotate,
