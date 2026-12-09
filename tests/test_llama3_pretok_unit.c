@@ -288,6 +288,9 @@ static const struct encode_case ENCODE_CASES[] = {
         {"qwen2", "2000", 4, {ID_2, ID_0, ID_0, ID_0}},
         {"llama-bpe", "ab", 1, {ID_AB}},
         {"qwen2", "ab", 2, {ID_A, ID_B}},
+        /* qwen4: qwen2's single digits, llama3's ignore_merges */
+        {"qwen4", "2000", 4, {ID_2, ID_0, ID_0, ID_0}},
+        {"qwen4", "ab", 1, {ID_AB}},
         {"llama-bpe", "a  <|eot_id|>", 3, {ID_A, ID_SP2, ID_EOT}},
         {"llama-bpe", "a  ", 2, {ID_A, ID_SP2}},
 };
