@@ -28,6 +28,7 @@
 #include <geist_weight.h>
 
 #include "arch_config.h"
+#include "forward/ple_ngram.h"
 #include "arena.h"
 #include "exec_plan.h"
 #include "sampler.h"
@@ -35,6 +36,8 @@
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
+
+struct gguf_tensor_t;
 #include <stdint.h>
 
 /* Largest attention head_dim the forward pass supports. The attention
@@ -151,6 +154,18 @@ struct transformer_layer_weights {
     struct geist_weight *mla_k_b_w, *mla_v_b_w;
     size_t               mla_n_heads;
 
+    /* ---- qwen4exp (config.hc > 0; zero otherwise). Two hyper-connection
+     * mixers per layer, [0] before the token mixer, [1] before the FFN:
+     * hc_norm [hc * HIDDEN] f32 (a gamma per stream), hc_down
+     * [hc_rank, hc * HIDDEN], hc_inject [hc, hc * HIDDEN], hc_up
+     * [hc * HIDDEN, hc_rank]. The n-gram layer's stage: ple_key
+     * [hc * HIDDEN, ngram width], ple_value [HIDDEN, ngram width], three
+     * grouped norms [hc * HIDDEN] f32, ple_conv [hc * HIDDEN, kernel] f32. */
+    struct geist_tensor hc_norm[2], hc_down[2], hc_inject[2], hc_up[2];
+    struct geist_weight hc_down_w[2], hc_inject_w[2], hc_up_w[2];
+    struct geist_tensor ple_key, ple_value, ple_norm_key, ple_norm_query, ple_norm_conv, ple_conv;
+    struct geist_weight ple_key_w, ple_value_w;
+
     /* ---- Pre-resolved kernels, one per projection. ---------------------- *
      * Filled at load time by the backend's resolve_weight; the forward
      * path calls them directly (no vtable, no dtype switch). A null
@@ -208,7 +223,7 @@ struct transformer_layer_weights {
     /* ---- Owning buffer handles, freed by destroy. NULL slots are "not
      * allocated". A BitNet-embedding block loads 20 tensors (7 projections,
      * 13 norms); overflowing this list is a hard load failure. */
-    struct geist_buffer *bufs[24];
+    struct geist_buffer *bufs[40]; /* qwen4exp layer 1: ~27, ~32 with F32 widening */
     size_t               n_bufs;
 };
 
@@ -485,6 +500,21 @@ struct transformer_arch_session {
     struct geist_buffer *dn_scratch_z;
     struct geist_buffer *dn_scratch_b; /* beta projection  [m_max, n_v_heads] */
     struct geist_buffer *dn_scratch_a; /* alpha projection [m_max, n_v_heads] */
+    /* qwen4exp: the hyper-connection residual [m_max, hc * HIDDEN] the
+     * family carries through the layers (h_in / h_out hold one mixed row)
+     * and its mixers' scratch: hc_xn and hc_gate [m_max, hc * HIDDEN],
+     * hc_lo [m_max, hc_rank], hc_inj [m_max, hc]. The n-gram stage's rows
+     * [m_max, ngram width], key [m_max, hc * HIDDEN], value
+     * [m_max, HIDDEN], and its conv history: ple_ring_n rows of
+     * hc * HIDDEN, row p % ple_ring_n holding position ple_ring_pos[...]. */
+    struct geist_buffer *hc_res, *hc_xn, *hc_gate, *hc_lo, *hc_inj;
+    /* [m_max, HIDDEN] zeros: what a block_only MoE layer's device route
+     * adds its experts to (it writes add + sum). nullptr: no device route. */
+    struct geist_buffer *block_zero;
+    struct geist_buffer *ple_emb, *ple_k, *ple_v;
+    float               *ple_ring;
+    int64_t             *ple_ring_pos;
+    size_t               ple_ring_n;
     /* Host staging of the chunked DeltaNet prefill (dn_run_prefill_chunked,
      * layer_deltanet.c), shared by the DeltaNet layers, which run one after
      * another. The first chunked prefill sizes it for m_max tokens and its
@@ -896,8 +926,14 @@ struct transformer_arch_state {
     struct geist_tensor output_norm;     /* [HIDDEN] — F32 */
     struct geist_tensor output_norm_b;   /* [HIDDEN] — F32; config.norm_layernorm, else no buffer */
     struct geist_tensor output_b;        /* [VOCAB] — F32; config.lm_head_bias, else no buffer */
-    struct geist_weight embed_table_w;   /* lm_head kernels */
-    struct geist_weight model_proj_w;    /* PLE model_proj kernels */
+    /* qwen4exp: the head's hyper-connection mixer (no output_norm), and
+     * the n-gram table, read in place a row at a time, with its hash. */
+    struct geist_tensor         hc_head_norm, hc_head_down, hc_head_up;
+    struct geist_weight         hc_head_down_w, hc_head_up_w;
+    const struct gguf_tensor_t *ngram_table; /* [rows, ngram_head_dim]; nullptr: none */
+    struct ple_ngram            ngram;
+    struct geist_weight         embed_table_w; /* lm_head kernels */
+    struct geist_weight         model_proj_w;  /* PLE model_proj kernels */
 
     /* Activation-side Walsh-Hadamard transform for checkpoints stored in a
      * rotated basis (prism.hadamard.* keys). Loaded and validated by

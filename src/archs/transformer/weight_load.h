@@ -100,6 +100,20 @@ compute_weight_arena_capacity(const struct geist_backend          *be,
                                                   struct geist_tensor             **out_views,
                                                   struct geist_weight             **out_weights);
 
+/* The 2-D tensor `name`, [rows[0] + ... + rows[n_parts-1]][n_in], as
+ * n_parts projections, part i its next rows[i] rows: a converter's merged
+ * [a | b] weight (qwen4exp's attn_qkv_gate, ssm_beta_alpha, hc_*_down_inject).
+ * Each part is resolved on the state's backend. */
+[[nodiscard]] enum geist_status load_layer_row_parts(struct transformer_arch_state    *st,
+                                                     struct gguf_ctx                  *gguf,
+                                                     struct transformer_layer_weights *L,
+                                                     const char                       *name,
+                                                     size_t                            n_parts,
+                                                     size_t                            n_in,
+                                                     const size_t        rows[static n_parts],
+                                                     struct geist_tensor views[static n_parts],
+                                                     struct geist_weight weights[static n_parts]);
+
 /* A mixture-of-experts FFN's tensors under the architecture prefix `arch`:
  * the router, the experts and, with config.moe_n_shared, the shared expert
  * (slot moe_n_experts) and its gate vector (host). On a GPU backend the

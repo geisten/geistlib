@@ -196,9 +196,10 @@ enum geist_status transformer_forward_one_layer(struct transformer_arch_session 
     /* Per-layer token mixer: DeltaNet layers (qwen35) replace the whole
      * attention stage; everything else is the family unit's. */
     const struct transformer_family *fam = st->family;
-    enum geist_status                s   = st->layers[layer_idx].mixer == GEIST_MIXER_DELTANET
-                                                   ? transformer_layer_run_deltanet_block(&ctx)
-                                                   : fam->attention_block(&ctx);
+    enum geist_status                s =
+            st->layers[layer_idx].mixer != GEIST_MIXER_DELTANET ? fam->attention_block(&ctx)
+            : fam->deltanet_block != nullptr ? fam->deltanet_block(&ctx)
+                                             : transformer_layer_run_deltanet_block(&ctx);
     transformer_profile_add(&g_layer_profile, TRANSFORMER_LAYER_PROFILE_ATTENTION, t0);
     if (s != GEIST_OK) {
         return s;

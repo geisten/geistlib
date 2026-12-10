@@ -29,6 +29,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* qwen4exp: the float oracle's output gate is sigmoid(z), not silu(z). */
+static bool deltanet_ref_gate_sigmoid;
+
 static inline void deltanet_mix_ref(size_t       seq,
                                     size_t       n_k_heads,
                                     size_t       n_v_heads,
@@ -105,7 +108,10 @@ static inline void deltanet_mix_ref(size_t       seq,
             const float inv = (float) (1.0 / sqrt(ss / (double) head_v + eps));
             for (size_t j = 0; j < head_v; j++) {
                 z[t * vd + h * head_v + j] =
-                        out[j] * inv * norm_w[j] * geist_test_silu(z[t * vd + h * head_v + j]);
+                        out[j] * inv * norm_w[j] *
+                        (deltanet_ref_gate_sigmoid
+                                 ? 1.0f / (1.0f + expf(-z[t * vd + h * head_v + j]))
+                                 : geist_test_silu(z[t * vd + h * head_v + j]));
             }
         }
     }

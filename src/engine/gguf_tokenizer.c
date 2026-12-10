@@ -593,11 +593,14 @@ static bool name_in(size_t n, const char *s, const char *const *list) {
                                              "glm4", /* LLAMA_VOCAB_PRE_TYPE_CHATGLM4 */
                                              "glm5", /* with ignore_merges: the same */
                                              nullptr};
-        static const char *const QWEN2[]  = {"qwen2", "qwen35", nullptr};
-        static const char *const QWEN35[] = {"qwen35", nullptr};
-        tok->pre_ignore_merges            = name_in(pre_len, pre, LLAMA3);
-        tok->pre_digits = tok->pre_ignore_merges ? 3 : name_in(pre_len, pre, QWEN2) ? 1 : 0;
-        tok->pre_marks  = name_in(pre_len, pre, QWEN35);
+        /* qwen4: qwen35's regex with ignore_merges (llama.cpp #33626). */
+        static const char *const QWEN2[]  = {"qwen2", "qwen35", "qwen4", nullptr};
+        static const char *const QWEN35[] = {"qwen35", "qwen4", nullptr};
+        static const char *const QWEN4[]  = {"qwen4", nullptr};
+        const bool               llama3   = name_in(pre_len, pre, LLAMA3);
+        tok->pre_ignore_merges            = llama3 || name_in(pre_len, pre, QWEN4);
+        tok->pre_digits                   = llama3 ? 3 : name_in(pre_len, pre, QWEN2) ? 1 : 0;
+        tok->pre_marks                    = name_in(pre_len, pre, QWEN35);
         /* The GPT-2 regex: LLAMA_VOCAB_PRE_TYPE_GPT2 and the types that share
          * its regex; the SMOLLM group runs "\p{N}" before it (#403). */
         static const char *const GPT2[] = {
@@ -1229,7 +1232,7 @@ static size_t bpe_chunk_to_ids(const struct gguf_tokenizer *tok,
                                bool                         byte_fallback) {
     if (buf_len == 0 || cap == 0)
         return 0;
-    if (tok->pre_ignore_merges) { /* llama.cpp's ignore_merges (Llama 3) */
+    if (tok->pre_ignore_merges) { /* llama.cpp's ignore_merges (Llama 3, qwen4) */
         const int32_t id = vocab_lookup(tok, buf, buf_len);
         if (id >= 0) {
             out[0] = id;

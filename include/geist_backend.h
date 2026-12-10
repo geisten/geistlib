@@ -429,6 +429,9 @@ struct geist_deltanet_mix_args {
      * returns GEIST_E_UNSUPPORTED with every state unchanged. */
     struct geist_tensor *conv_state_out;
     struct geist_tensor *delta_state_out;
+    /* The output gate is sigmoid(z) (qwen4exp), not silu(z). A backend
+     * without it returns GEIST_E_UNSUPPORTED with every state unchanged. */
+    bool gate_sigmoid;
 };
 
 /* Arguments for fused->attention_kv_int8 and attention_kv_int4 (the int4
@@ -1243,6 +1246,36 @@ struct geist_backend_fused {
      * nullptr = that twin. EXPERIMENTAL. */
     enum geist_status (*attention_sinks)(struct geist_backend                    *be,
                                          const struct geist_attention_sinks_args *args);
+
+    /* qwen4exp's hyper-connections: hc residual streams of d per token,
+     * F32 DENSE contiguous rows. nullptr or GEIST_E_UNSUPPORTED (nothing
+     * dispatched): the architecture's host path.
+     *
+     * grouped_rmsnorm: x, y [m, groups * d], w [groups * d]; every d-slice
+     * of a row normalized on its own, times its slice of w. y may alias x.
+     * hc_collapse: x, gate [m, hc * d], y [m, d];
+     *   y[t, c] = (1/hc) sum_s x[t, s*d + c] * sigmoid(gate[t, s*d + c]).
+     * hc_scatter: inj [m, hc] (nullptr: every weight 1), o [m, d],
+     *   r [m, hc * d]; r[t, s*d + c] = (accumulate ? r[t, s*d + c] : 0) +
+     *   2 * sigmoid(scale * inj[t, s]) * o[t, c]. */
+    enum geist_status (*grouped_rmsnorm)(struct geist_backend      *be,
+                                         size_t                     groups,
+                                         float                      eps,
+                                         const struct geist_tensor *x,
+                                         const struct geist_tensor *w,
+                                         struct geist_tensor       *y);
+    enum geist_status (*hc_collapse)(struct geist_backend      *be,
+                                     size_t                     hc,
+                                     const struct geist_tensor *x,
+                                     const struct geist_tensor *gate,
+                                     struct geist_tensor       *y);
+    enum geist_status (*hc_scatter)(struct geist_backend      *be,
+                                    size_t                     hc,
+                                    float                      scale,
+                                    bool                       accumulate,
+                                    const struct geist_tensor *inj,
+                                    const struct geist_tensor *o,
+                                    struct geist_tensor       *r);
 };
 
 /* ====================================================================== */

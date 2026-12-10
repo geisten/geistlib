@@ -101,6 +101,13 @@ static void release_layer_weight_aux(struct transformer_layer_weights *L) {
     release_weight_aux(&L->mla_q_a_w);
     release_weight_aux(&L->mla_kv_a_w);
     release_weight_aux(&L->mla_kv_b_w);
+    for (size_t m = 0; m < 2; m++) {
+        release_weight_aux(&L->hc_down_w[m]);
+        release_weight_aux(&L->hc_inject_w[m]);
+        release_weight_aux(&L->hc_up_w[m]);
+    }
+    release_weight_aux(&L->ple_key_w);
+    release_weight_aux(&L->ple_value_w);
     /* Absorbed MLA's per-head slices (#375), mla_n_heads each. */
     struct geist_weight **heads[] = {&L->mla_k_b_w, &L->mla_v_b_w};
     for (size_t p = 0; p < 2; p++) {
@@ -1590,8 +1597,10 @@ size_t transformer_head_dim_max(const struct transformer_arch_state *st) {
     /* β mode: GGUF is fully transpiled into the backend arena by now;
      * drop the mmap. mmap-alias mode keeps it — kernels read weight
      * bytes directly from the mmap pages, so the GGUF must stay open
-     * for state lifetime. (Closed in transformer_state_destroy.) */
-    if (!mmap_alias_mode && !be->desc->caps.weights_device_copy && st->gguf != nullptr) {
+     * for state lifetime, as does qwen4exp's n-gram table, read in place.
+     * (Closed in transformer_state_destroy.) */
+    if (!mmap_alias_mode && !be->desc->caps.weights_device_copy && st->gguf != nullptr &&
+        st->ngram_table == nullptr) {
         gguf_close((struct gguf_ctx *) st->gguf);
         st->gguf = nullptr;
     }
@@ -2120,6 +2129,8 @@ void transformer_state_destroy(struct transformer_arch_state *st) {
         }
         release_weight_aux(&st->embed_table_w);
         release_weight_aux(&st->model_proj_w);
+        release_weight_aux(&st->hc_head_down_w);
+        release_weight_aux(&st->hc_head_up_w);
         transformer_rotation_release(st);
         safe_free((void **) &st->spec_sketch);
         safe_free((void **) &st->spec_row_scale);

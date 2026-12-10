@@ -47,7 +47,10 @@ enum geist_status transformer_output_norm(struct transformer_arch_state *st,
     struct geist_backend                  *be    = st->backend;
     const struct geist_backend_primitives *prims = be->desc->prims;
     const int64_t                          d     = (int64_t) st->d_model;
-    struct geist_tensor                    t_w   = view_1d(st->output_norm.buffer, d);
+    if (st->config.no_output_norm) {
+        return GEIST_OK; /* the family's head mixer already normed (qwen4exp) */
+    }
+    struct geist_tensor t_w = view_1d(st->output_norm.buffer, d);
     if (st->output_norm_b.buffer == nullptr) {
         return prims->rmsnorm(be, t_h, &t_w, st->config.rms_eps, t_h);
     }

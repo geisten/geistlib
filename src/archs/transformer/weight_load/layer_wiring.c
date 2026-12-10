@@ -450,6 +450,114 @@ enum geist_status load_layer_slices(struct transformer_arch_state    *st,
             st, gguf, L, name, nullptr, n_slices, n_out, n_in, true, out_views, out_weights);
 }
 
+/* Views and resolved weights of the parts of buf, row_bytes a row, part i
+ * the rows after part i - 1's. GEIST_E_UNSUPPORTED: some part has no
+ * kernel (every part is still set up). */
+[[nodiscard]] static enum geist_status bind_row_parts(struct geist_backend *be,
+                                                      struct geist_buffer  *buf,
+                                                      enum geist_dtype      dtype,
+                                                      enum geist_layout     layout,
+                                                      size_t                row_bytes,
+                                                      size_t                n_parts,
+                                                      size_t                n_in,
+                                                      const size_t          rows[static n_parts],
+                                                      struct geist_tensor   views[static n_parts],
+                                                      struct geist_weight weights[static n_parts]) {
+    const struct geist_backend_vtbl *v    = be->desc->vtbl;
+    const uint8_t                   *host = (const uint8_t *) v->buffer_map(buf);
+    if (host == nullptr) {
+        geist_backend_set_error(be, GEIST_E_BACKEND, "transformer: buffer_map returned null");
+        return GEIST_E_BACKEND;
+    }
+    enum geist_status s   = GEIST_OK;
+    size_t            off = 0;
+    for (size_t i = 0; i < n_parts; i++) {
+        views[i] = make_view_2d(buf, dtype, layout, (int64_t) rows[i], (int64_t) n_in);
+        views[i].offset += (int64_t) off;
+        weights[i] = (struct geist_weight) {
+                .raw        = host + views[i].offset,
+                .raw_nbytes = rows[i] * row_bytes,
+                .n_in       = (int32_t) n_in,
+                .n_out      = (int32_t) rows[i],
+                .dtype      = (uint16_t) dtype,
+        };
+        off += rows[i] * row_bytes;
+        if (v->resolve_weight == nullptr)
+            continue;
+        be->calibration.locked     = true;
+        const enum geist_status rs = v->resolve_weight(be, &weights[i]);
+        if (rs != GEIST_OK && rs != GEIST_E_UNSUPPORTED) {
+            s = rs;
+            break;
+        }
+        if (rs == GEIST_E_UNSUPPORTED)
+            s = GEIST_E_UNSUPPORTED;
+    }
+    v->buffer_unmap(buf);
+    return s;
+}
+
+enum geist_status load_layer_row_parts(struct transformer_arch_state    *st,
+                                       struct gguf_ctx                  *gguf,
+                                       struct transformer_layer_weights *L,
+                                       const char                       *name,
+                                       size_t                            n_parts,
+                                       size_t                            n_in,
+                                       const size_t                      rows[static n_parts],
+                                       struct geist_tensor               views[static n_parts],
+                                       struct geist_weight               weights[static n_parts]) {
+    struct geist_backend *be    = st->backend;
+    size_t                total = 0, elems = 0;
+    for (size_t i = 0; i < n_parts; i++) {
+        if (rows[i] == 0 || ckd_add(&total, total, rows[i])) {
+            total = 0;
+            break;
+        }
+    }
+    if (total == 0 || n_in == 0 || ckd_mul(&elems, total, n_in)) {
+        geist_backend_set_error(be, GEIST_E_FORMAT, "transformer: '%s' has no valid shape", name);
+        return GEIST_E_FORMAT;
+    }
+    const struct gguf_tensor_t *t   = nullptr;
+    struct geist_buffer        *buf = nullptr;
+    enum geist_status s = load_tensor_to_buffer(st, gguf, name, elems, WEIGHT_LINEAR, &t, &buf);
+    if (s == GEIST_OK)
+        s = layer_keep(st, L, buf, name);
+    if (s != GEIST_OK)
+        return s;
+    const struct dtype_map_entry dm = map_gguf_dtype(t->dtype);
+    if (!dm.supported || t->nbytes % total != 0) {
+        geist_backend_set_error(be,
+                                GEIST_E_UNSUPPORTED,
+                                "transformer: '%s' (%s) cannot be split by rows",
+                                name,
+                                gguf_dtype_name(t->dtype));
+        return GEIST_E_UNSUPPORTED;
+    }
+    /* A backend without a half-precision linear (vulkan) gets a small
+     * tensor widened to F32 once, as load_layer_proj_rope_il does. */
+    s = bind_row_parts(
+            be, buf, dm.dtype, dm.layout, t->nbytes / total, n_parts, n_in, rows, views, weights);
+    const bool half = dm.dtype == GEIST_DTYPE_F16 || dm.dtype == GEIST_DTYPE_BF16;
+    if (s == GEIST_E_UNSUPPORTED && half && elems <= (4u << 20)) {
+        s = load_f32_buffer_rope_il(st, gguf, name, elems, 0, WEIGHT_LINEAR, &buf);
+        if (s == GEIST_OK)
+            s = layer_keep(st, L, buf, name);
+        if (s == GEIST_OK)
+            s = bind_row_parts(be,
+                               buf,
+                               GEIST_DTYPE_F32,
+                               GEIST_LAYOUT_DENSE,
+                               n_in * sizeof(float),
+                               n_parts,
+                               n_in,
+                               rows,
+                               views,
+                               weights);
+    }
+    return s == GEIST_E_UNSUPPORTED ? refuse_unresolved(be, name, gguf_dtype_name(t->dtype)) : s;
+}
+
 enum geist_status moe_wire_layer(struct transformer_arch_state    *st,
                                  struct gguf_ctx                  *gguf,
                                  struct transformer_layer_weights *L,
@@ -720,7 +828,7 @@ layer_tensor(char name[static 64], const struct transformer_layer_weights *L, co
     if (st->family != nullptr && st->family->wire_layer != nullptr) {
         s = st->family->wire_layer(st, gguf, L);
     }
-    if (s == GEIST_OK) {
+    if (s == GEIST_OK && L->attn_norm.buffer == nullptr) {
         s = load_layer_norm(
                 st, gguf, L, layer_tensor(name, L, "attn_norm.weight"), st->d_model, &L->attn_norm);
     }
@@ -1107,6 +1215,9 @@ load_globals(struct geist_backend *be, struct gguf_ctx *gguf, struct transformer
     }
     if (s != GEIST_OK) {
         return s;
+    }
+    if (st->config.no_output_norm) {
+        return GEIST_OK; /* and no biases: the family declares none */
     }
     struct geist_buffer *buf = nullptr;
     s = st->config.output_norm_scale != 0.0f

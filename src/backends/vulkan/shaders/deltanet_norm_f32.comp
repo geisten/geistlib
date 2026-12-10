@@ -14,6 +14,7 @@
  *   mode 1 (after the scan): o of v-head v sits in the v slot of the row
  *     (row + 2 * keyd + v * dv, written there by the scan);
  *     z = rmsnorm(o, norm_w) * silu(z). len = dv.
+ *   mode 2: as mode 1 with sigmoid(z) (qwen4exp's gate).
  *
  * The reduction order matches deltanet_delta_f32's (subgroupAdd + one
  * shared pass). Bindings: 0 qkv, 1 z, 2 norm_w. Dispatch: gx = vectors,
@@ -83,7 +84,8 @@ void main() {
                 uint i = tid + e * VK_DN_NORM_WG;
                 if (i < pc.len) {
                     uint zi = pc.z_off + t * pc.n_vh * pc.len + vec * pc.len + i;
-                    z[zi] = (x[e] * inv * nw[pc.nw_off + i]) * silu(z[zi]);
+                    float g = pc.mode == 2u ? 1.0 / (1.0 + exp(-z[zi])) : silu(z[zi]);
+                    z[zi] = (x[e] * inv * nw[pc.nw_off + i]) * g;
                 }
             }
         }

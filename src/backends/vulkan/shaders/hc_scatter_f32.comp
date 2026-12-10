@@ -1,0 +1,36 @@
+#version 450
+
+/* qwen4exp's hyper-connection combine (fused->hc_scatter): every stream
+ * takes the block output o, weighted by its own scatter weight,
+ *   r[t, s*d + c] = (accumulate ? r[t, s*d + c] : 0) + w(t, s) * o[t, c]
+ *   w(t, s) = has_inj ? 2 * sigmoid(scale * inj[t, s]) : 1
+ * One invocation per element of r. Flags: bit 0 accumulate, bit 1 has_inj. */
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer I { float inj[]; };
+layout(set = 0, binding = 1) readonly buffer O { float o[]; };
+layout(set = 0, binding = 2) buffer R { float r[]; };
+
+layout(push_constant) uniform Push {
+    uint n; /* m * hc * d */
+    uint d;
+    uint hc;
+    uint inj_offset;
+    uint o_offset;
+    uint r_offset;
+    float scale;
+    uint flags;
+} pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.n) {
+        return;
+    }
+    uint c = i % pc.d, ts = i / pc.d; /* t * hc + s */
+    uint t = ts / pc.hc;
+    float w = (pc.flags & 2u) != 0u ? 2.0 / (1.0 + exp(-pc.scale * inj[pc.inj_offset + ts])) : 1.0;
+    float v = w * o[pc.o_offset + t * pc.d + c];
+    r[pc.r_offset + i] = (pc.flags & 1u) != 0u ? r[pc.r_offset + i] + v : v;
+}

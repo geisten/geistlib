@@ -1,0 +1,53 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+
+/* Grouped RMSNorm (qwen4exp hyper-connections, fused->grouped_rmsnorm):
+ * row r of x is `groups` vectors of feat, each normalized on its own and
+ * scaled by its own slice of w:
+ *   y[r, g*feat + j] = x[r, g*feat + j] / rms(x[r, g*feat ..]) * w[g*feat + j]
+ * One workgroup per (row, group); the reduction is rmsnorm_f32's. y may
+ * alias x. Contiguous rows. */
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer X { float x[]; };
+layout(set = 0, binding = 1) readonly buffer W { float w[]; };
+layout(set = 0, binding = 2) buffer Y { float y[]; };
+
+layout(push_constant) uniform Push {
+    uint vecs; /* rows * groups */
+    uint feat;
+    uint groups;
+    uint x_offset;
+    uint w_offset;
+    uint y_offset;
+    float eps;
+} pc;
+
+shared float partial[256];
+
+void main() {
+    uint vec = gl_WorkGroupID.x;
+    uint lid = gl_LocalInvocationID.x;
+    uint base = vec * pc.feat;
+    uint wb = pc.w_offset + (vec % pc.groups) * pc.feat;
+    float sum = 0.0;
+    for (uint j = lid; j < pc.feat; j += 256) {
+        float v = x[pc.x_offset + base + j];
+        sum = fma(v, v, sum);
+    }
+    sum = subgroupAdd(sum);
+    if (subgroupElect()) {
+        partial[gl_SubgroupID] = sum;
+    }
+    barrier();
+    float total = 0.0;
+    for (uint i = 0; i < gl_NumSubgroups; i++) {
+        total += partial[i];
+    }
+    float inv = inversesqrt(total / float(pc.feat) + pc.eps);
+    for (uint j = lid; j < pc.feat; j += 256) {
+        y[pc.y_offset + base + j] = x[pc.x_offset + base + j] * inv * w[wb + j];
+    }
+}
