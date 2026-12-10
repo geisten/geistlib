@@ -61,8 +61,8 @@ static enum geist_status hc_norm(struct transformer_layer_forward_ctx *ctx,
     const size_t                      hc = ctx->st->config.hc, d = ctx->st->d_model;
     const struct geist_backend_fused *f = ctx->fused;
     if (f != nullptr && f->grouped_rmsnorm != nullptr) {
-        const struct geist_tensor tx = view_2d(x, (int64_t) rows, (int64_t) (hc * d));
-        struct geist_tensor       ty = view_2d(y, (int64_t) rows, (int64_t) (hc * d));
+        const struct geist_tensor tx = view_2d(x, (int64_t) rows, (int64_t) hc * (int64_t) d);
+        struct geist_tensor       ty = view_2d(y, (int64_t) rows, (int64_t) hc * (int64_t) d);
         const enum geist_status   s  = f->grouped_rmsnorm(ctx->be, hc, ctx->eps, &tx, w, &ty);
         if (s != GEIST_E_UNSUPPORTED)
             return s;
@@ -88,8 +88,8 @@ static enum geist_status hc_collapse(struct transformer_layer_forward_ctx *ctx,
     const size_t                      seq = ctx->seq;
     const struct geist_backend_fused *f   = ctx->fused;
     if (f != nullptr && f->hc_collapse != nullptr) {
-        const struct geist_tensor tx = view_2d(x, (int64_t) seq, (int64_t) (hc * d));
-        const struct geist_tensor tg = view_2d(gate, (int64_t) seq, (int64_t) (hc * d));
+        const struct geist_tensor tx = view_2d(x, (int64_t) seq, (int64_t) hc * (int64_t) d);
+        const struct geist_tensor tg = view_2d(gate, (int64_t) seq, (int64_t) hc * (int64_t) d);
         struct geist_tensor       ty = view_2d(out, (int64_t) seq, (int64_t) d);
         const enum geist_status   s  = f->hc_collapse(ctx->be, hc, &tx, &tg, &ty);
         if (s != GEIST_E_UNSUPPORTED)
@@ -126,8 +126,8 @@ static enum geist_status hc_scatter(struct transformer_layer_forward_ctx *ctx,
     if (f != nullptr && f->hc_scatter != nullptr) {
         const struct geist_tensor ti = view_2d(inj, (int64_t) seq, (int64_t) hc);
         const struct geist_tensor to = view_2d(o_buf, (int64_t) seq, (int64_t) d);
-        struct geist_tensor       tr = view_2d(sess->hc_res, (int64_t) seq, (int64_t) (hc * d));
-        const enum geist_status   s  = f->hc_scatter(
+        struct geist_tensor tr = view_2d(sess->hc_res, (int64_t) seq, (int64_t) hc * (int64_t) d);
+        const enum geist_status s = f->hc_scatter(
                 ctx->be, hc, sc, accumulate, inj != nullptr ? &ti : nullptr, &to, &tr);
         if (s != GEIST_E_UNSUPPORTED)
             return s;
@@ -278,9 +278,10 @@ static enum geist_status ngram_stage(struct transformer_layer_forward_ctx *ctx) 
      * uncached (BAR), where this loop's scattered reads took 38 s of a
      * 512-token prefill on the RTX 2080 Ti. */
     const size_t seq = ctx->seq;
-    float *mem = heap_alloc_n_aligned(seq * (2 * wide + d) + wide * (5 + K), sizeof(float), 64);
-    if (mem == nullptr)
+    void *raw = heap_alloc_n_aligned(seq * (2 * wide + d) + wide * (5 + K), sizeof(float), 64);
+    if (raw == nullptr)
         return GEIST_E_OOM;
+    float *mem = raw;
     float *R = mem, *key = R + seq * wide, *val = key + seq * wide, *q = val + seq * d;
     float *gt = q + wide, *nk = gt + wide, *nq = nk + wide, *nc = nq + wide, *cw = nc + wide;
     struct {
@@ -345,7 +346,7 @@ static enum geist_status ngram_stage(struct transformer_layer_forward_ctx *ctx) 
     }
     if (s == GEIST_OK)
         s = ctx->v->buffer_upload(sess->hc_res, seq * wide * sizeof(float), (const uint8_t *) R);
-    safe_free((void **) &mem);
+    safe_free(&raw);
     return s;
 }
 

@@ -447,6 +447,8 @@ static void qwen35_session_free(struct transformer_arch_session *sess) {
             sess->mtp_target_raw,
             sess->mtp_target_shifted,
             sess->mtp_txn_pending_h,
+            sess->ple_ring,
+            sess->ple_ring_pos,
     };
     for (size_t i = 0; i < sizeof host / sizeof host[0]; i++)
         safe_free(&host[i]);
@@ -457,6 +459,8 @@ static void qwen35_session_free(struct transformer_arch_session *sess) {
     sess->mtp_target_raw         = nullptr;
     sess->mtp_target_shifted     = nullptr;
     sess->mtp_txn_pending_h      = nullptr;
+    sess->ple_ring               = nullptr;
+    sess->ple_ring_pos           = nullptr;
     struct geist_buffer **bufs[] = {
             &sess->qgate_joint,
             &sess->qgate_gate,
@@ -607,20 +611,17 @@ static bool q4x_meta_u64(struct gguf_ctx *g, const char *key, size_t n, uint64_t
     if (!gguf_get_meta_array_info(g, key, &vt, &cnt, &p) || cnt < n)
         return false;
     for (size_t i = 0; i < n; i++) {
-        switch (vt) {
-        case GGUF_META_VT_U32:
-        case GGUF_META_VT_I32: {
-            uint32_t v;
-            memcpy(&v, p + i * 4, 4);
-            out[i] = v;
-            break;
-        }
-        case GGUF_META_VT_U64:
-        case GGUF_META_VT_I64:
-            memcpy(&out[i], p + i * 8, 8);
-            break;
-        default:
+        const size_t w = vt == GGUF_META_VT_U32 || vt == GGUF_META_VT_I32   ? 4
+                         : vt == GGUF_META_VT_U64 || vt == GGUF_META_VT_I64 ? 8
+                                                                            : 0;
+        if (w == 0)
             return false;
+        uint32_t v32 = 0;
+        if (w == 4) {
+            memcpy(&v32, p + i * 4, 4);
+            out[i] = v32;
+        } else {
+            memcpy(&out[i], p + i * 8, 8);
         }
     }
     return true;
@@ -640,19 +641,25 @@ static void populate_qwen4exp(struct gguf_ctx *gguf, struct transformer_arch_sta
 
     /* The n-gram embedding; any key missing leaves ngram_table null and
      * populate_layers refuses the file. */
-    struct ple_ngram *ng = &st->ngram;
-    uint64_t          layer[1], ngram = 0, per = 0, eos = 0, img = 0, dim = 0, kern = 0;
-    if (!q4x_meta_u64(gguf, "qwen4exp.ple.layers", 1, layer) ||
-        !gguf_get_meta_u32(gguf, "qwen4exp.ple.ngram_size", &u) || (ngram = u) < 2 ||
-        ngram > PLE_NGRAM_MAX || !gguf_get_meta_u32(gguf, "qwen4exp.ple.heads_per_ngram", &u) ||
-        (per = u) == 0 || (ngram - 1) * per > PLE_NGRAM_HEADS_MAX ||
-        !gguf_get_meta_u32(gguf, "qwen4exp.ple.eos_token_id", &u) || (eos = u) > INT32_MAX ||
-        !gguf_get_meta_u32(gguf, "qwen4exp.ple.conv_kernel", &u) || (kern = u) == 0 ||
-        !gguf_get_meta_u32(gguf, "qwen4exp.embedding_length_per_layer_input", &u) || (dim = u) == 0)
+    struct ple_ngram        *ng     = &st->ngram;
+    static const char *const keys[] = {"qwen4exp.ple.ngram_size",
+                                       "qwen4exp.ple.heads_per_ngram",
+                                       "qwen4exp.ple.eos_token_id",
+                                       "qwen4exp.ple.conv_kernel",
+                                       "qwen4exp.embedding_length_per_layer_input"};
+    uint32_t                 v[5]   = {};
+    uint64_t                 layer[1];
+    for (size_t i = 0; i < 5; i++)
+        if (!gguf_get_meta_u32(gguf, keys[i], &v[i]))
+            return;
+    const uint64_t ngram = v[0], per = v[1], eos = v[2], kern = v[3], dim = v[4];
+    if (!q4x_meta_u64(gguf, "qwen4exp.ple.layers", 1, layer) || ngram < 2 ||
+        ngram > PLE_NGRAM_MAX || per == 0 || (ngram - 1) * per > PLE_NGRAM_HEADS_MAX ||
+        eos > INT32_MAX || kern == 0 || dim == 0)
         return;
-    img                = gguf_get_meta_u32(gguf, "qwen4exp.ple.image_token_id", &u) ? u : eos;
-    const size_t heads = (size_t) ((ngram - 1) * per);
-    uint64_t     off[PLE_NGRAM_HEADS_MAX], voc[PLE_NGRAM_HEADS_MAX];
+    const uint64_t img   = gguf_get_meta_u32(gguf, "qwen4exp.ple.image_token_id", &u) ? u : eos;
+    const size_t   heads = (size_t) ((ngram - 1) * per);
+    uint64_t       off[PLE_NGRAM_HEADS_MAX], voc[PLE_NGRAM_HEADS_MAX];
     if (!q4x_meta_u64(gguf, "qwen4exp.ple.layer_multipliers", (size_t) ngram, ng->mult) ||
         !q4x_meta_u64(gguf, "qwen4exp.ple.head_offsets", heads, off) ||
         !q4x_meta_u64(gguf, "qwen4exp.ple.head_vocab_sizes", heads, voc))
@@ -928,8 +935,6 @@ static void qwen4exp_session_free(struct transformer_arch_session *sess) {
                                     &sess->block_zero};
     for (size_t i = 0; i < sizeof bufs / sizeof bufs[0]; i++)
         transformer_buffer_release(be, bufs[i]);
-    safe_free((void **) &sess->ple_ring);
-    safe_free((void **) &sess->ple_ring_pos);
     qwen35moe_session_free(sess);
 }
 
