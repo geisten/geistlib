@@ -19,6 +19,7 @@
 #include "blocks.h"
 #include "ple_ngram.h"
 #include "gguf_dequant.h"
+#include "heap.h"
 
 #include <math.h>
 #include <string.h>
@@ -272,23 +273,33 @@ static enum geist_status ngram_stage(struct transformer_layer_forward_ctx *ctx) 
     if (s != GEIST_OK)
         return s;
 
-    float       *R   = map_f(ctx, sess->hc_res);
-    float       *key = map_f(ctx, sess->ple_k);
-    const float *val = map_f(ctx, sess->ple_v);
-    float       *q   = map_f(ctx, sess->hc_xn); /* scratch: the mixer after us rewrites it */
-    float       *gtd = map_f(ctx, sess->hc_gate);
-    const float *nk  = map_f(ctx, L->ple_norm_key.buffer);
-    const float *nq  = map_f(ctx, L->ple_norm_query.buffer);
-    const float *nc  = map_f(ctx, L->ple_norm_conv.buffer);
-    const float *cw  = map_f(ctx, L->ple_conv.buffer); /* [wide, K] */
-    if (R == nullptr || key == nullptr || val == nullptr || q == nullptr || gtd == nullptr ||
-        nk == nullptr || nq == nullptr || nc == nullptr || cw == nullptr)
-        return GEIST_E_BACKEND;
+    /* One bulk copy of every input into host memory, one upload of R
+     * after: on a GPU backend the buffers are device memory the host reads
+     * uncached (BAR), where this loop's scattered reads took 38 s of a
+     * 512-token prefill on the RTX 2080 Ti. */
+    const size_t seq = ctx->seq;
+    float *mem = heap_alloc_n_aligned(seq * (2 * wide + d) + wide * (5 + K), sizeof(float), 64);
+    if (mem == nullptr)
+        return GEIST_E_OOM;
+    float *R = mem, *key = R + seq * wide, *val = key + seq * wide, *q = val + seq * d;
+    float *gt = q + wide, *nk = gt + wide, *nq = nk + wide, *nc = nq + wide, *cw = nc + wide;
+    struct {
+        struct geist_buffer *b;
+        size_t               n;
+        float               *dst;
+    } const in[] = {{sess->hc_res, seq * wide, R},
+                    {sess->ple_k, seq * wide, key},
+                    {sess->ple_v, seq * d, val},
+                    {L->ple_norm_key.buffer, wide, nk},
+                    {L->ple_norm_query.buffer, wide, nq},
+                    {L->ple_norm_conv.buffer, wide, nc},
+                    {L->ple_conv.buffer, wide * K, cw}};
+    for (size_t i = 0; i < sizeof in / sizeof in[0] && s == GEIST_OK; i++)
+        s = ctx->v->buffer_download(in[i].n * sizeof(float), (uint8_t *) in[i].dst, in[i].b);
     const float inv_sqrt_d = 1.0f / sqrtf((float) d);
-    for (size_t t = 0; t < ctx->seq && s == GEIST_OK; t++) {
+    for (size_t t = 0; t < seq && s == GEIST_OK; t++) {
         const size_t p  = ctx->q_position + t;
-        float       *Rt = R + t * wide, *kt = key + t * wide, *qt = q + t * wide;
-        float       *gt = gtd + t * wide;
+        float       *Rt = R + t * wide, *kt = key + t * wide, *qt = q;
         grouped_norm(hc, d, ctx->eps, kt, nk, kt);
         grouped_norm(hc, d, ctx->eps, Rt, nq, qt);
         for (size_t k = 0; k < hc; k++) {
@@ -332,15 +343,9 @@ static enum geist_status ngram_stage(struct transformer_layer_forward_ctx *ctx) 
             Rt[c] += gt[c] + acc * sigmoidf(acc);
         }
     }
-    ctx->v->buffer_unmap(L->ple_conv.buffer);
-    ctx->v->buffer_unmap(L->ple_norm_conv.buffer);
-    ctx->v->buffer_unmap(L->ple_norm_query.buffer);
-    ctx->v->buffer_unmap(L->ple_norm_key.buffer);
-    ctx->v->buffer_unmap(sess->hc_gate);
-    ctx->v->buffer_unmap(sess->hc_xn);
-    ctx->v->buffer_unmap(sess->ple_v);
-    ctx->v->buffer_unmap(sess->ple_k);
-    ctx->v->buffer_unmap(sess->hc_res);
+    if (s == GEIST_OK)
+        s = ctx->v->buffer_upload(sess->hc_res, seq * wide * sizeof(float), (const uint8_t *) R);
+    safe_free((void **) &mem);
     return s;
 }
 
