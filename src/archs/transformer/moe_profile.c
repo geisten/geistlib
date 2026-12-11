@@ -56,9 +56,14 @@ uint64_t moe_profile_key(const struct gguf_ctx *gguf) {
 
 bool moe_profile_dir(size_t n, char dir[static n]) {
     const char *env = getenv("GEIST_MOE_PROFILE_CACHE");
-    if (env == nullptr || env[0] == '\0' || strcmp(env, "0") == 0)
-        return false; /* opt-in */
-    if (strcmp(env, "1") == 0)
+    if (env != nullptr && strcmp(env, "0") == 0)
+        return false;
+    /* Unset or empty: on (#621), except under CI, whose runs and A/B pairs
+     * must not place experts by what an earlier job counted. */
+    const char *ci = getenv("CI");
+    if ((env == nullptr || env[0] == '\0') && ci != nullptr && ci[0] != '\0')
+        return false;
+    if (env == nullptr || env[0] == '\0' || strcmp(env, "1") == 0)
         return geist_cache_dir(n, "moe-profile", dir);
     const int w = snprintf(dir, n, "%s", env);
     return w > 0 && (size_t) w < n;

@@ -601,10 +601,25 @@ static int check_determinism(void) {
 }
 
 static int check_dir(void) {
-    int  fails = 0;
-    char dir[512];
+    int         fails = 0;
+    char        dir[512];
+    const char *ci_env = getenv("CI");
+    char        ci[64] = {0};
+    if (ci_env != nullptr)
+        snprintf(ci, sizeof ci, "%s", ci_env);
     unsetenv("GEIST_MOE_PROFILE_CACHE");
-    fails += geist_expect(!moe_profile_dir(sizeof dir, dir), "no variable: no cache (opt-in)");
+    setenv("CI", "true", 1);
+    fails += geist_expect(!moe_profile_dir(sizeof dir, dir), "no variable under CI: no cache");
+    unsetenv("CI");
+    setenv("XDG_CACHE_HOME", "/x", 1);
+    fails += geist_expect(moe_profile_dir(sizeof dir, dir) &&
+                                  strcmp(dir, "/x/geist/moe-profile") == 0,
+                          "no variable: the XDG cache directory (the default)");
+    setenv("GEIST_MOE_PROFILE_CACHE", "", 1);
+    fails += geist_expect(moe_profile_dir(sizeof dir, dir), "empty: the default");
+    unsetenv("XDG_CACHE_HOME");
+    if (ci_env != nullptr)
+        setenv("CI", ci, 1);
     setenv("GEIST_MOE_PROFILE_CACHE", "0", 1);
     fails += geist_expect(!moe_profile_dir(sizeof dir, dir), "0: no cache");
     setenv("GEIST_MOE_PROFILE_CACHE", "1", 1);
