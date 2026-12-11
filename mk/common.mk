@@ -589,7 +589,8 @@ $(BUILD_DIR)/tests/test_session_penalties_int.o: CFLAGS += -fno-fast-math -ffp-c
 # silence, and none was a bug (numbers in #343).
 CONVERSION_DIRS := src/base src/io src/engine src/sampling src/archs/vision_siglip \
                    src/archs/decknet \
-                   src/backends/cpu_scalar src/backends/metal src/backends/vulkan
+                   src/backends/cpu_scalar src/backends/metal src/backends/vulkan \
+                   src/backends/cuda
 $(foreach d,$(CONVERSION_DIRS),$(BUILD_DIR)/$(d)/%.o): CFLAGS_STRICT += -Wconversion -Wsign-conversion
 $(BUILD_DIR)/tools/%.o: CFLAGS += -Wconversion -Wsign-conversion
 

@@ -4,7 +4,7 @@ Backends are compiled in with `BACKENDS="..."` at build time (run `make clean`
 when you change the list). `geist_backend_create("auto")` picks `metal` on
 Apple Silicon when it is compiled in and finds a GPU; otherwise, and on every
 other platform, the first compiled CPU backend in preference order —
-`cpu_neon`, `cpu_x86`, `cpu_scalar`. Vulkan is selected only by name.
+`cpu_neon`, `cpu_x86`, `cpu_scalar`. Vulkan and CUDA are selected only by name.
 `GEIST_BACKEND=<name>` replaces `"auto"` with that name. A model that Metal
 picked by `"auto"` cannot run (a weight format it has no kernel for, or a GPU
 memory-budget refusal) loads on the CPU backend instead; see
@@ -405,6 +405,37 @@ limit fails the load.
 | `GEIST_VK_DECKNET_ONLY=1` | a Vulkan backend for decknet streams alone (#533, `DECKNET=1`, [decknet](DECKNET.md#vulkan-and-the-raspberry-pi-5)): the subgroup requirement is not checked and no model pipeline is built, so it comes up on a device the model shaders do not compile on (Mesa V3DV on the Raspberry Pi 5, #92); every weight is refused, so no model loads on it |
 | `GEIST_VK_DECKNET_MEMORY=host\|device` | where a decknet stream's buffers on Vulkan live (#533, `DECKNET=1`, [decknet](DECKNET.md#vulkan-on-a-desktop-gpu)): `host` is mapped host memory the device works on in place, `device` is device-local memory with staging buffers for the frame and for what the CPU reads. Unset: `host` on an integrated GPU or a software device, `device` on a discrete one |
 | `GEIST_KV_INT8=0 GEIST_KV_F16=0` | FP32 KV cache, for comparing against `cpu_scalar` (CPU defaults to INT8, Vulkan to F16) |
+
+## CUDA (NVIDIA GPU, skeleton)
+
+Status: a skeleton. The backend loads the driver, opens device 0, and runs
+buffers and `prims->add` on the GPU; every other primitive returns
+`GEIST_E_UNSUPPORTED`, and it has no weight resolver and no fused table, so
+no model runs on it yet. Later phases follow the Vulkan backend: the
+primitives, a `linear_t` over the quantized dtypes, the fused table, then
+the MoE expert split.
+
+```sh
+make TARGET=linux BACKENDS="cuda cpu_x86 cpu_scalar" bin
+bin/linux/release/tests/test_backend_cuda_unit   # SKIPs (77) without a device
+```
+
+- **Build:** no CUDA toolkit. `libcuda` is `dlopen`ed at create and the few
+  driver API declarations the backend calls live in
+  `src/backends/cuda/cu_internal.h`, so the backend compiles on every
+  target; without the NVIDIA driver `geist_backend_create("cuda")` returns
+  `GEIST_E_UNSUPPORTED`.
+- **Kernels:** CUDA C in `src/backends/cuda/kernels/*.cu`, compiled to PTX
+  (`compute_75`) by the pinned nvcc and committed as `*_ptx.h`;
+  `make cuda-kernels` regenerates them (`NVCC_VERSION` in
+  `mk/backend-cuda.mk`). The driver JIT-compiles the PTX for the card when
+  the module loads, so the headers run on Turing (RTX 20xx) and every later
+  GPU.
+- **Runtime:** the NVIDIA driver only (`libcuda.so.1`).
+- **Buffers:** host-visible by default (pinned host memory mapped into the
+  device, so `buffer_map` works), VRAM for `GEIST_MEMORY_DEVICE` and
+  KV-cache buffers, as on Vulkan. Each kernel launch waits for the GPU
+  before it returns; streams come with the fused table.
 
 ## Resident memory per backend
 

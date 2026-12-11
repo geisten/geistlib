@@ -84,6 +84,7 @@ shrinks.
 | cpu_x86 | `src/backends/cpu_x86/` | base, public, quant, backend_common, cpu_scalar | backend: x86-64-v3 with AVX-512/VNNI dispatch; falls back to cpu_scalar, the portable reference, for the fused table, the resolver and the kernels it has none of its own for (#441) |
 | metal | `src/backends/metal/` | base, public, quant, backend_common | backend: Apple GPU |
 | vulkan | `src/backends/vulkan/` | base, public, quant, backend_common | backend: Vulkan GPU |
+| cuda | `src/backends/cuda/` | base, public, quant, backend_common | backend: NVIDIA GPU through the CUDA driver API (skeleton) |
 | transformer | `src/archs/transformer/` | base, public, quant, io, formats, sampling, backend_common | arch: the decoder stack, families, forward blocks, weight loading |
 | audio_conformer | `src/archs/audio_conformer/` | base, public, quant, io, formats, backend_common | arch: the Conformer audio tower |
 | vision_siglip | `src/archs/vision_siglip/` | base, public, quant, io, formats, backend_common, third_party | arch: the SigLIP vision tower |
@@ -95,7 +96,7 @@ Composition point `src/engine/arch_registry.c` may also use transformer, audio_c
 
 Composition point `src/engine/decknet.c` may also use decknet, metal, vulkan.
 
-Composition point `src/engine/backend_registry.c` may also use cpu_neon, cpu_scalar, cpu_x86, cpu_xtensa, metal, vulkan.
+Composition point `src/engine/backend_registry.c` may also use cpu_neon, cpu_scalar, cpu_x86, cpu_xtensa, metal, vulkan, cuda.
 <!-- layers:end -->
 
 In words:

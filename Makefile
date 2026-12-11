@@ -570,10 +570,11 @@ distclean:
 # `make format` rewrites in place; `make format-check` is dry-run for CI.
 # Covers the whole src/ tree (recursive), tests/, and any root-level *.c/*.h.
 # third_party/ is vendored and intentionally excluded, as are the GENERATED
-# SPIR-V shader headers (*_spv.h, emitted by `make vulkan-shaders`) — machine
+# SPIR-V shader headers (*_spv.h, emitted by `make vulkan-shaders`) and the CUDA
+# PTX headers (*_ptx.h, `make cuda-kernels`) — machine
 # output is not subject to the style gate and reformatting it would churn.
 FORMAT_FILES := $(wildcard *.c *.h tests/*.c tests/*.h tools/*.c tools/*.h) \
-                $(shell find src \( -name '*.c' -o -name '*.h' \) ! -name '*_spv.h')
+                $(shell find src \( -name '*.c' -o -name '*.h' \) ! -name '*_spv.h' ! -name '*_ptx.h')
 
 # The tree is formatted with clang-format 22 and CI pins 22.1.5. Other
 # majors disagree with it on code nobody has touched -- Ubuntu's apt ships
