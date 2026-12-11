@@ -395,8 +395,8 @@ static enum geist_status run_attn(struct geist_backend *be,
 }
 
 static void test_prims(void) {
-    constexpr size_t R = 7;
-    constexpr size_t C = 1000;
+    constexpr size_t R           = 7;
+    constexpr size_t C           = 1000;
     float           *x           = geist_test_fill(R * C, 0.37f, 0.3f, 12.0f, 0.5f);
     float           *z           = geist_test_fill(R * C, 0.11f, 1.1f, 2.0f, -0.25f);
     float           *w           = geist_test_fill(C, 0.05f, 0.7f, 1.0f, 1.0f);
