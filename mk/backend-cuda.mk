@@ -33,8 +33,11 @@ cuda-kernels:
 	  out="$${f%.cu}_ptx.h"; sym=$$(basename $${f%.cu})_ptx; \
 	  $(NVCC) -ptx -arch=$(NVCC_ARCH) -O3 "$$f" -o "$$out.ptx"; \
 	  { echo "/* generated from $$f — make cuda-kernels */"; \
+	    echo "#pragma GCC diagnostic push"; \
+	    echo "#pragma GCC diagnostic ignored \"-Woverlength-strings\""; \
 	    echo "static const char $$sym[] ="; \
 	    sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/^/        "/' -e 's/$$/\\n"/' "$$out.ptx"; \
-	    echo "        ;"; } > "$$out"; \
+	    echo "        ;"; \
+	    echo "#pragma GCC diagnostic pop"; } > "$$out"; \
 	  rm -f "$$out.ptx"; echo "  $$out"; \
 	done
