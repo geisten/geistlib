@@ -18,6 +18,11 @@ release folds them in here (`scripts/changelog.py`).
   the CPU.
 
 ### Changed
+- **The MoE profile cache is on by default (#621).** `GEIST_MOE_PROFILE_CACHE`
+  unset now means `~/.cache/geist/moe-profile` (or `$XDG_CACHE_HOME`'s); `0`
+  turns it off, and with `CI` set an unset variable stays off. On the RTX
+  2080 Ti (Vulkan, profile counted on another text) Qwen4-35B-A3B decodes
+  44 -> 55 tok/s and Qwen3.6-35B-A3B 70 -> 88 tok/s, both with faster prefill.
 - **Layer split: the GPU stage's output rows come back by DMA (#84).** The
   split read them on the host straight out of the stage's scratch, which on
   Vulkan is the uncached BAR window (24-90 MB/s, #78). A split session now

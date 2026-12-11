@@ -8,20 +8,20 @@
  * counts are added to the ones read at load when the model is destroyed
  * and written to the profile cache, one file per model:
  *
- *   GEIST_MOE_PROFILE_CACHE unset, "" or "0"  no cache (the default)
- *   GEIST_MOE_PROFILE_CACHE=1     $XDG_CACHE_HOME/geist/moe-profile or
- *                                 ~/.cache/geist/moe-profile
+ *   GEIST_MOE_PROFILE_CACHE unset, "" or "1"  $XDG_CACHE_HOME/geist/moe-profile
+ *                                 or ~/.cache/geist/moe-profile (the default
+ *                                 since #621; unset or "" with CI set: none)
+ *   GEIST_MOE_PROFILE_CACHE="0"   no cache
  *   GEIST_MOE_PROFILE_CACHE=<dir> that directory
  *   file <dir>/<key>.txt, key = 16 hex digits (moe_profile_key)
  *
  * The next load places the GPU's expert copies by them (moe_gpu.c), unless
- * GEIST_MOE_PROFILE names a file, which wins. Opt-in because a profile
- * trades prefill for decode with the model on a discrete GPU: Qwen3.6-35B-A3B
- * on an RTX 2080 Ti decoded ~16 % faster and prefilled ~10 % slower with
- * one (runs 1826/1830), the GPU then holding 79 % of the rows a prefill
- * chunk routes. With the 2,000 hottest experts instead of all 3,862 that
- * fit, prefill was at 568-579 tok/s (run 1845; 507 with all of them, 561
- * without a profile, runs 1840/1841).
+ * GEIST_MOE_PROFILE names a file, which wins. It was opt-in while a profile
+ * traded prefill for decode (Qwen3.6-35B-A3B, RTX 2080 Ti: decode +16 %,
+ * prefill -10 %, runs 1826/1830). Since the prefill rows stage cold experts
+ * (#239) both gain (#621, Vulkan, 512-token text prompt, profile counted on
+ * another text): Qwen3.6-35B-A3B prefill 621 -> 485 ms, decode 70 -> 88
+ * tok/s; Qwen4-35B-A3B prefill ~1094 -> ~964 ms, decode 44 -> 55 tok/s.
  *
  * Prefill rows (#239 follow-up): a prefill chunk's experts are counted a
  * second time, by rows: expert e of a layer with m rows in the chunk adds
