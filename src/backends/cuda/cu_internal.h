@@ -109,6 +109,39 @@ struct cu_fns {
 
 /* ---- Backend state ------------------------------------------------------ */
 
+/* The weight dtypes linear.cu has a kernel for, in its kernel order. */
+enum cu_wtype : uint32_t {
+    CU_W_F32,
+    CU_W_F16,
+    CU_W_Q8_0,
+    CU_W_Q4_0,
+    CU_W_Q5_0,
+    CU_W_Q4_K,
+    CU_W_Q5_K,
+    CU_W_Q6_K,
+    CU_W_COUNT,
+};
+static_assert(sizeof(enum cu_wtype) == sizeof(uint32_t));
+
+/* A pinned host allocation (CU_BUF_HOST, not a view): an aliased buffer
+ * inside one gets its device address (the scratch pool and the weight
+ * arena hand out such slices). */
+struct cu_pinned {
+    void       *host;
+    CUdeviceptr dev;
+    size_t      bytes;
+};
+
+/* A weight resolve_weight copied to VRAM, keyed by the host bytes it came
+ * from (geist_weight has no backend slot; Vulkan keys its copies the same
+ * way). */
+struct cu_weight {
+    const void   *raw;
+    CUdeviceptr   dev;
+    size_t        row_bytes;
+    enum cu_wtype type;
+};
+
 struct cu_state {
     struct geist_backend *backend; /* for the error slot of buffer calls */
     void                 *lib;     /* dlopen handle of libcuda */
@@ -116,10 +149,24 @@ struct cu_state {
     CUdevice              dev;
     CUcontext             ctx; /* the device's primary context, retained */
     bool                  ctx_retained;
-    CUmodule              ew_mod; /* kernels/ew.cu */
-    CUfunction            k_add_f32;
-    int                   cc_major, cc_minor;
-    char                  name[CU_NAME_MAX];
+    bool                  scratch_device; /* GEIST_CUDA_SCRATCH_DEVICE, default on */
+    CUmodule              ew_mod;         /* kernels/ew.cu */
+    CUmodule              ops_mod;        /* kernels/ops.cu */
+    CUmodule              lin_mod;        /* kernels/linear.cu */
+    CUfunction k_add_f32, k_mul_f32, k_scale_f32, k_add_bias_f32, k_silu_f32, k_gelu_tanh_f32,
+            k_rmsnorm_f32, k_rope_f32, k_attention, k_argmax_f32;
+    CUfunction        k_linear[CU_W_COUNT];
+    struct cu_pinned *pinned;
+    size_t            n_pinned, cap_pinned;
+    struct cu_weight *weights;
+    size_t            n_weights, cap_weights;
+    /* VRAM for the host-pointer linear kernels' x and y and for argmax's
+     * index, grown on demand, freed at destroy. */
+    CUdeviceptr stage;
+    size_t      stage_bytes;
+    CUdeviceptr argmax_out;
+    int         cc_major, cc_minor;
+    char        name[CU_NAME_MAX];
 };
 
 /* Where a buffer's bytes live. */

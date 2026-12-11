@@ -1,0 +1,295 @@
+/*
+ * src/backends/cuda/kernels/ops.cu — the CUDA backend's primitives:
+ * elementwise ops, rmsnorm, rope, attention and argmax. `make
+ * cuda-kernels` compiles this file to PTX (ops_ptx.h); extern "C": the
+ * backend looks the kernels up by name.
+ *
+ * Numerics follow cpu_scalar's (src/backends/cpu_scalar,
+ * src/backends/common/gemma4_kernels.c): the same formulas in the same
+ * order where an element is computed by one thread (silu's overflow-safe
+ * form, gelu_tanh with tanhf, rmsnorm's double sum, the attention's
+ * blocked online softmax with its exp floor). Reductions run in a
+ * different order, so sums differ in the last bits. No -use_fast_math.
+ */
+#include <cuda_fp16.h>
+
+typedef unsigned long long u64;
+
+/* Grid-stride loop over n elements. */
+#define GRID_LOOP(i, n)                                                              \
+    for (u64 i = (u64) blockIdx.x * blockDim.x + threadIdx.x; i < (n);               \
+         i += (u64) gridDim.x * blockDim.x)
+
+extern "C" __global__ void geist_mul_f32(const float *a, const float *b, float *y, u64 n) {
+    GRID_LOOP(i, n) {
+        y[i] = a[i] * b[i];
+    }
+}
+
+extern "C" __global__ void geist_scale_f32(const float *x, float s, float *y, u64 n) {
+    GRID_LOOP(i, n) {
+        y[i] = x[i] * s;
+    }
+}
+
+/* y[i] = x[i] + b[i % cols]: a bias row over every row of x. */
+extern "C" __global__ void geist_add_bias_f32(const float *x, const float *b, float *y, u64 n,
+                                              u64 cols) {
+    GRID_LOOP(i, n) {
+        y[i] = x[i] + b[i % cols];
+    }
+}
+
+/* silu_fp32_ooo's overflow-safe form (#275). */
+extern "C" __global__ void geist_silu_f32(const float *x, float *y, u64 n) {
+    GRID_LOOP(i, n) {
+        const float xi = x[i];
+        const float e  = expf(-fabsf(xi));
+        y[i]           = xi >= 0.0f ? xi / (1.0f + e) : (xi * e) / (1.0f + e);
+    }
+}
+
+extern "C" __global__ void geist_gelu_tanh_f32(const float *x, float *y, u64 n) {
+    const float K0 = 0.7978845608028654f; /* sqrt(2/pi) */
+    const float K1 = 0.044715f;
+    GRID_LOOP(i, n) {
+        const float v = x[i];
+        const float u = K0 * (v + K1 * v * v * v);
+        y[i]          = 0.5f * v * (1.0f + tanhf(u));
+    }
+}
+
+/* ---- Block reductions (blockDim.x a multiple of 32, at most 1024) ------- */
+
+__device__ double block_sum_d(double v, double *red) {
+    for (int o = 16; o > 0; o >>= 1) {
+        v += __shfl_down_sync(0xffffffffu, v, o);
+    }
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nw = blockDim.x >> 5;
+    if (lane == 0) {
+        red[warp] = v;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        v = lane < nw ? red[lane] : 0.0;
+        for (int o = 16; o > 0; o >>= 1) {
+            v += __shfl_down_sync(0xffffffffu, v, o);
+        }
+        if (lane == 0) {
+            red[0] = v;
+        }
+    }
+    __syncthreads();
+    const double r = red[0];
+    __syncthreads();
+    return r;
+}
+
+__device__ float block_max_f(float v, float *red) {
+    for (int o = 16; o > 0; o >>= 1) {
+        v = fmaxf(v, __shfl_down_sync(0xffffffffu, v, o));
+    }
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nw = blockDim.x >> 5;
+    if (lane == 0) {
+        red[warp] = v;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        v = lane < nw ? red[lane] : -INFINITY;
+        for (int o = 16; o > 0; o >>= 1) {
+            v = fmaxf(v, __shfl_down_sync(0xffffffffu, v, o));
+        }
+        if (lane == 0) {
+            red[0] = v;
+        }
+    }
+    __syncthreads();
+    const float r = red[0];
+    __syncthreads();
+    return r;
+}
+
+/* y = x * w * rsqrt(mean(x^2) + eps), one block per row of `feat`
+ * elements; the sum of squares in double, as cpu_scalar. y may alias x. */
+extern "C" __global__ void geist_rmsnorm_f32(const float *x, const float *w, float *y, u64 feat,
+                                             float eps) {
+    __shared__ double red[32];
+    const float      *xr = x + blockIdx.x * feat;
+    float            *yr = y + blockIdx.x * feat;
+    double            s  = 0.0;
+    for (u64 i = threadIdx.x; i < feat; i += blockDim.x) {
+        s += (double) xr[i] * (double) xr[i];
+    }
+    s               = block_sum_d(s, red);
+    const float inv = (float) (1.0 / sqrt(s / (double) feat + (double) eps));
+    for (u64 i = threadIdx.x; i < feat; i += blockDim.x) {
+        yr[i] = xr[i] * inv * w[i];
+    }
+}
+
+/* rope_apply in place: x [seq, heads, head_dim], cos/sin [seq, n_rot]; the
+ * pairs (i, i + n_rot / 2) of each head's first n_rot dims rotate. */
+extern "C" __global__ void geist_rope_f32(float *x, const float *cs, const float *sn, u64 seq,
+                                          u64 heads, u64 head_dim, u64 n_rot) {
+    const u64 half = n_rot / 2;
+    GRID_LOOP(idx, seq * heads * half) {
+        const u64    i     = idx % half;
+        const u64    sh    = idx / half; /* s * heads + h */
+        const u64    s     = sh / heads;
+        float       *xh    = x + sh * head_dim;
+        const float *cos_s = cs + s * n_rot;
+        const float *sin_s = sn + s * n_rot;
+        const float  a     = xh[i];
+        const float  b     = xh[i + half];
+        xh[i]              = a * cos_s[i] - b * sin_s[i];
+        xh[i + half]       = b * cos_s[i + half] + a * sin_s[i + half];
+    }
+}
+
+/* ---- Attention ----------------------------------------------------------- */
+
+/* Keys per block of scores (gemma4_kernels.h ATTN_F32_BLOCK) and the exp
+ * floor (ATTN_EXP_FLOOR). */
+#define ATTN_BLOCK 512
+#define ATTN_EXP_FLOOR (-60.0f)
+/* Head dims per thread: blockDim.x * ATTN_DPT >= head_dim. */
+#define ATTN_DPT 4
+
+/* One block per (query row t, query head h): q [n_q, hq, d], k and v
+ * [n_kv, hkv, d] (F32, or F16 when f16 != 0), out [n_q, hq, d]. Causal,
+ * with an optional sliding window, scale 1 (the arch pre-scales q). The
+ * blocked online softmax of attention_kv_rows: scores a block at a time,
+ * the running max and sum carried, the output accumulated unnormalized
+ * and divided by the sum last. Each warp scores keys, each thread owns
+ * head dims tid, tid + blockDim.x, ... */
+extern "C" __global__ void geist_attention(const float *q, const void *k, const void *v,
+                                           float *out, u64 n_kv, u64 q_offset, u64 hq, u64 hkv,
+                                           u64 d, u64 window, int f16) {
+    __shared__ float  scores[ATTN_BLOCK];
+    __shared__ float  redf[32];
+    __shared__ double redd[32];
+    const u64         t     = blockIdx.x / hq;
+    const u64         h     = blockIdx.x % hq;
+    const u64         kv_h  = h / (hq / hkv);
+    const u64         q_pos = q_offset + t;
+    const float      *qv    = q + (t * hq + h) * d;
+    float            *outv  = out + (t * hq + h) * d;
+    const int         lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nw = blockDim.x >> 5;
+    float             acc[ATTN_DPT];
+    for (int r = 0; r < ATTN_DPT; r++) {
+        acc[r] = 0.0f;
+    }
+    if (n_kv == 0) {
+        for (u64 i = threadIdx.x; i < d; i += blockDim.x) {
+            outv[i] = 0.0f;
+        }
+        return;
+    }
+    const u64 s_lo = window > 0 && q_pos + 1 > window ? q_pos + 1 - window : 0;
+    const u64 s_hi = q_pos < n_kv - 1 ? q_pos : n_kv - 1; /* inclusive */
+    float     max_score = 0.0f;
+    double    sum_exp   = 0.0;
+    for (u64 b0 = s_lo; b0 <= s_hi; b0 += ATTN_BLOCK) {
+        const u64 n = s_hi - b0 < ATTN_BLOCK ? s_hi - b0 + 1 : ATTN_BLOCK;
+        for (u64 j = warp; j < n; j += nw) {
+            const u64 row = ((b0 + j) * hkv + kv_h) * d;
+            float     dot = 0.0f;
+            for (u64 i = lane; i < d; i += 32) {
+                const float kk = f16 ? __half2float(((const __half *) k)[row + i])
+                                     : ((const float *) k)[row + i];
+                dot += qv[i] * kk;
+            }
+            for (int o = 16; o > 0; o >>= 1) {
+                dot += __shfl_down_sync(0xffffffffu, dot, o);
+            }
+            if (lane == 0) {
+                scores[j] = dot;
+            }
+        }
+        __syncthreads();
+        float bm = -INFINITY;
+        for (u64 j = threadIdx.x; j < n; j += blockDim.x) {
+            bm = fmaxf(bm, scores[j]);
+        }
+        const float block_max = block_max_f(bm, redf);
+        if (b0 == s_lo) {
+            max_score = block_max;
+        } else if (block_max > max_score) {
+            const float dd = max_score - block_max;
+            const float c  = dd < ATTN_EXP_FLOOR ? 0.0f : expf(dd);
+            sum_exp *= c;
+            for (int r = 0; r < ATTN_DPT; r++) {
+                acc[r] *= c;
+            }
+            max_score = block_max;
+        }
+        double ps = 0.0;
+        for (u64 j = threadIdx.x; j < n; j += blockDim.x) {
+            const float e = expf(fmaxf(scores[j] - max_score, ATTN_EXP_FLOOR));
+            scores[j]     = e;
+            ps += e;
+        }
+        sum_exp += block_sum_d(ps, redd); /* also orders the scores writes */
+        for (int r = 0; r < ATTN_DPT; r++) {
+            const u64 i = threadIdx.x + (u64) r * blockDim.x;
+            if (i >= d) {
+                break;
+            }
+            float a = acc[r];
+            for (u64 j = 0; j < n; j++) {
+                const u64   row = ((b0 + j) * hkv + kv_h) * d;
+                const float vv  = f16 ? __half2float(((const __half *) v)[row + i])
+                                      : ((const float *) v)[row + i];
+                a += scores[j] * vv;
+            }
+            acc[r] = a;
+        }
+        __syncthreads(); /* the next block's scores overwrite these */
+    }
+    const float inv = sum_exp > 0.0 ? (float) (1.0 / sum_exp) : 0.0f;
+    for (int r = 0; r < ATTN_DPT; r++) {
+        const u64 i = threadIdx.x + (u64) r * blockDim.x;
+        if (i < d) {
+            outv[i] = sum_exp > 0.0 ? acc[r] * inv : 0.0f;
+        }
+    }
+}
+
+/* ---- argmax -------------------------------------------------------------- */
+
+/* One block: the lowest index of the row's maximum (geist_sampler_argmax:
+ * fmaxf, so a NaN never wins), written to *out. */
+extern "C" __global__ void geist_argmax_f32(const float *x, u64 n, int *out) {
+    __shared__ float redf[32];
+    __shared__ u64   best_i[32];
+    float            m = -INFINITY;
+    for (u64 i = threadIdx.x; i < n; i += blockDim.x) {
+        m = fmaxf(m, x[i]);
+    }
+    m = block_max_f(m, redf);
+    if (m == -INFINITY && n > 0) {
+        m = x[0]; /* all NaN or -inf: the scan's start value */
+    }
+    u64 bi = n;
+    for (u64 i = threadIdx.x; i < n && bi == n; i += blockDim.x) {
+        if (x[i] == m) {
+            bi = i;
+        }
+    }
+    for (int o = 16; o > 0; o >>= 1) {
+        const u64 other = __shfl_down_sync(0xffffffffu, bi, o);
+        bi              = other < bi ? other : bi;
+    }
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nw = blockDim.x >> 5;
+    if (lane == 0) {
+        best_i[warp] = bi;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        u64 r = n;
+        for (int w = 0; w < nw; w++) {
+            r = best_i[w] < r ? best_i[w] : r;
+        }
+        *out = r < n ? (int) r : 0;
+    }
+}

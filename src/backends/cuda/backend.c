@@ -1,14 +1,15 @@
 /*
  * src/backends/cuda/backend.c — the CUDA backend: driver loader, device and
- * context, buffers, and the kernels it has so far.
+ * context, buffers, primitives, the weight resolver and linear_t.
  *
  * Layer: BACKEND (cuda).
  *
- * Status: skeleton. Buffers and prims->add run on the GPU; every other
- * primitive answers GEIST_E_UNSUPPORTED, there is no weight resolver and
- * no fused table, so no model loads on it yet. The plan (later phases) is
- * the Vulkan backend's shape: primitives, a linear_t over the quantized
- * dtypes, the fused table, then the MoE expert split.
+ * Status: dense decode (#625 phase 2). Every primitive runs on the GPU;
+ * resolve_weight copies F32 / F16 / Q8_0 / Q4_0 / Q5_0 / Q4_K / Q5_K /
+ * Q6_K matrices to VRAM and fused->linear_t runs them there; argmax runs
+ * on the device. KV caches (FP32) and, where the arch allows it (#488),
+ * the scratch pool are VRAM. No fused FFN/attention ops, no F16 KV, no
+ * MoE route yet: the arch decomposes into the primitives.
  *
  * Runtime: libcuda is dlopen'd at create (cu_internal.h); kernels are PTX
  * built by the pinned nvcc and committed (kernels/<name>_ptx.h, `make
@@ -17,9 +18,11 @@
  * Buffers follow the Vulkan backend's placement: host-visible by default
  * (pinned host memory mapped into the device, so buffer_map holds for the
  * arch's host reads), VRAM for GEIST_MEMORY_DEVICE and KV_CACHE-role
- * buffers. Every launch synchronizes the context before it returns.
- * ponytail: one sync per op; streams and CUDA graphs come with the fused
- * table, when ops are batched per token.
+ * buffers. An aliased buffer inside a pinned allocation (scratch pool
+ * slots, weight arena tensors) gets its device address; one elsewhere
+ * (the GGUF mmap) is host-only and kernels refuse it.
+ * ponytail: every launch synchronizes the context before it returns; one
+ * stream per session and CUDA graphs for the decode step are phase 3.
  */
 #define GEIST_INTERNAL_BACKEND_LAYER
 
@@ -29,7 +32,12 @@
 #include "checked.h"
 #include "tensor_view.h"
 
+#include "env.h"
+#include "quant.h"
+
 #include "kernels/ew_ptx.h"
+#include "kernels/linear_ptx.h"
+#include "kernels/ops_ptx.h"
 
 #include <geist_util.h> /* struct geist_backend_memory */
 
@@ -95,16 +103,90 @@ cu_call(struct geist_backend *be, const struct cu_state *st, CUresult r, const c
 }
 
 static void cu_destroy_state(struct geist_backend *be, struct cu_state *st) {
-    if (st->ctx_retained) {
-        if (st->ew_mod != nullptr && st->fn.CtxSetCurrent(st->ctx) == CU_SUCCESS) {
-            (void) st->fn.ModuleUnload(st->ew_mod);
+    if (st->ctx_retained && st->fn.CtxSetCurrent(st->ctx) == CU_SUCCESS) {
+        for (size_t i = 0; i < st->n_weights; i++) {
+            (void) st->fn.MemFree(st->weights[i].dev);
         }
+        if (st->stage != 0) {
+            (void) st->fn.MemFree(st->stage);
+        }
+        if (st->argmax_out != 0) {
+            (void) st->fn.MemFree(st->argmax_out);
+        }
+        CUmodule mods[] = {st->ew_mod, st->ops_mod, st->lin_mod};
+        for (size_t i = 0; i < sizeof mods / sizeof mods[0]; i++) {
+            if (mods[i] != nullptr) {
+                (void) st->fn.ModuleUnload(mods[i]);
+            }
+        }
+    }
+    if (st->ctx_retained) {
         (void) st->fn.PrimaryCtxRelease(st->dev);
     }
     if (st->lib != nullptr) {
         dlclose(st->lib);
     }
+    geist_backend_free(be, st->weights);
+    geist_backend_free(be, st->pinned);
     geist_backend_free(be, st);
+}
+
+/* Loads one kernels/<what>.cu module. An empty PTX string is a header that
+ * still holds the placeholder (no `make cuda-kernels` since its .cu
+ * changed): refused by name instead of by the driver's "invalid image". */
+[[nodiscard]] static enum geist_status cu_module(struct geist_backend *be,
+                                                 struct cu_state      *st,
+                                                 const char           *ptx,
+                                                 const char           *what,
+                                                 CUmodule             *out) {
+    if (ptx[0] == '\0') {
+        geist_backend_set_error(be,
+                                GEIST_E_BACKEND,
+                                "cuda: kernels/%s_ptx.h is a placeholder; run `make cuda-kernels`",
+                                what);
+        return GEIST_E_BACKEND;
+    }
+    return cu_call(be, st, st->fn.ModuleLoadData(out, ptx), "cuModuleLoadData");
+}
+
+/* The modules and every kernel the backend launches. */
+[[nodiscard]] static enum geist_status cu_load_kernels(struct geist_backend *be,
+                                                       struct cu_state      *st) {
+    enum geist_status s = cu_module(be, st, ew_ptx, "ew", &st->ew_mod);
+    if (s == GEIST_OK) {
+        s = cu_module(be, st, ops_ptx, "ops", &st->ops_mod);
+    }
+    if (s == GEIST_OK) {
+        s = cu_module(be, st, linear_ptx, "linear", &st->lin_mod);
+    }
+    const struct {
+        CUfunction *fn;
+        CUmodule    mod;
+        const char *name;
+    } k[] = {
+            {&st->k_add_f32, st->ew_mod, "geist_add_f32"},
+            {&st->k_mul_f32, st->ops_mod, "geist_mul_f32"},
+            {&st->k_scale_f32, st->ops_mod, "geist_scale_f32"},
+            {&st->k_add_bias_f32, st->ops_mod, "geist_add_bias_f32"},
+            {&st->k_silu_f32, st->ops_mod, "geist_silu_f32"},
+            {&st->k_gelu_tanh_f32, st->ops_mod, "geist_gelu_tanh_f32"},
+            {&st->k_rmsnorm_f32, st->ops_mod, "geist_rmsnorm_f32"},
+            {&st->k_rope_f32, st->ops_mod, "geist_rope_f32"},
+            {&st->k_attention, st->ops_mod, "geist_attention"},
+            {&st->k_argmax_f32, st->ops_mod, "geist_argmax_f32"},
+            {&st->k_linear[CU_W_F32], st->lin_mod, "geist_linear_f32"},
+            {&st->k_linear[CU_W_F16], st->lin_mod, "geist_linear_f16"},
+            {&st->k_linear[CU_W_Q8_0], st->lin_mod, "geist_linear_q8_0"},
+            {&st->k_linear[CU_W_Q4_0], st->lin_mod, "geist_linear_q4_0"},
+            {&st->k_linear[CU_W_Q5_0], st->lin_mod, "geist_linear_q5_0"},
+            {&st->k_linear[CU_W_Q4_K], st->lin_mod, "geist_linear_q4_K"},
+            {&st->k_linear[CU_W_Q5_K], st->lin_mod, "geist_linear_q5_K"},
+            {&st->k_linear[CU_W_Q6_K], st->lin_mod, "geist_linear_q6_K"},
+    };
+    for (size_t i = 0; i < sizeof k / sizeof k[0] && s == GEIST_OK; i++) {
+        s = cu_call(be, st, st->fn.ModuleGetFunction(k[i].fn, k[i].mod, k[i].name), k[i].name);
+    }
+    return s;
 }
 
 /* Device 0 and its primary context, then the kernels. A missing driver or
@@ -148,13 +230,7 @@ static void cu_destroy_state(struct geist_backend *be, struct cu_state *st) {
                     "cuDeviceGetAttribute");
     }
     if (s == GEIST_OK) {
-        s = cu_call(be, st, st->fn.ModuleLoadData(&st->ew_mod, ew_ptx), "cuModuleLoadData(ew)");
-    }
-    if (s == GEIST_OK) {
-        s = cu_call(be,
-                    st,
-                    st->fn.ModuleGetFunction(&st->k_add_f32, st->ew_mod, "geist_add_f32"),
-                    "cuModuleGetFunction(geist_add_f32)");
+        s = cu_load_kernels(be, st);
     }
     return s;
 }
@@ -167,7 +243,11 @@ static void cu_destroy_state(struct geist_backend *be, struct cu_state *st) {
         geist_backend_set_error(be, GEIST_E_OOM, "cuda: failed to allocate state");
         return GEIST_E_OOM;
     }
-    *st                 = (struct cu_state) {.backend = be};
+    /* GEIST_CUDA_SCRATCH_DEVICE=0 keeps the scratch pool in host-visible
+     * memory (as GEIST_VK_SCRATCH_DEVICE=0): slower, every host fallback
+     * still maps it. */
+    *st = (struct cu_state) {.backend        = be,
+                             .scratch_device = geist_env_flag("GEIST_CUDA_SCRATCH_DEVICE", true)};
     enum geist_status s = cu_load(be, st);
     if (s == GEIST_OK) {
         s = cu_open_device(be, st);
@@ -210,6 +290,54 @@ static void cu_destroy(struct geist_backend *be) {
 
 /* ---- Buffers ------------------------------------------------------------ */
 
+/* Records a pinned allocation for cu_pinned_dev. */
+[[nodiscard]] static enum geist_status
+cu_pinned_add(struct geist_backend *be, struct cu_state *st, const struct geist_buffer *buf) {
+    if (st->n_pinned == st->cap_pinned) {
+        const size_t      cap = st->cap_pinned == 0 ? 16 : 2 * st->cap_pinned;
+        size_t            bytes;
+        struct cu_pinned *np = nullptr;
+        if (!ckd_mul(&bytes, cap, sizeof *np)) {
+            np = geist_backend_alloc(be, bytes, alignof(struct cu_pinned));
+        }
+        if (np == nullptr) {
+            geist_backend_set_error(be, GEIST_E_OOM, "cuda: pinned table alloc failed");
+            return GEIST_E_OOM;
+        }
+        if (st->n_pinned > 0) {
+            memcpy(np, st->pinned, st->n_pinned * sizeof *np);
+        }
+        geist_backend_free(be, st->pinned);
+        st->pinned     = np;
+        st->cap_pinned = cap;
+    }
+    st->pinned[st->n_pinned++] =
+            (struct cu_pinned) {.host = buf->host, .dev = buf->dev, .bytes = buf->bytes};
+    return GEIST_OK;
+}
+
+static void cu_pinned_remove(struct cu_state *st, const void *host) {
+    for (size_t i = 0; i < st->n_pinned; i++) {
+        if (st->pinned[i].host == host) {
+            st->pinned[i] = st->pinned[--st->n_pinned];
+            return;
+        }
+    }
+}
+
+/* The device address of host bytes [p, p + n) when they lie inside one
+ * pinned allocation, else 0. */
+[[nodiscard]] static CUdeviceptr cu_pinned_dev(const struct cu_state *st, const void *p, size_t n) {
+    const uintptr_t a = (uintptr_t) p;
+    for (size_t i = 0; i < st->n_pinned; i++) {
+        const uintptr_t base = (uintptr_t) st->pinned[i].host;
+        if (a >= base && a - base <= st->pinned[i].bytes && n <= st->pinned[i].bytes - (a - base)) {
+            return st->pinned[i].dev + (CUdeviceptr) (a - base);
+        }
+    }
+    return 0;
+}
+
 [[nodiscard]] static enum geist_status cu_buffer_create(struct geist_backend  *be,
                                                         size_t                 bytes,
                                                         enum geist_buffer_role role,
@@ -224,10 +352,11 @@ static void cu_destroy(struct geist_backend *be) {
     /* As vulkan: the arch maps most buffers (rope tables, scratch, logits),
      * so host-visible unless the caller asks for VRAM; KV caches are read
      * whole every decode step and live in VRAM. */
-    const bool           host_req = (memory_flags & (GEIST_MEMORY_HOST | GEIST_MEMORY_HOST_VISIBLE |
-                                                     GEIST_MEMORY_MAPPED)) != 0;
-    const bool           device   = !host_req && ((memory_flags & GEIST_MEMORY_DEVICE) != 0 ||
-                                                  role == GEIST_BUFFER_KV_CACHE);
+    const bool host_req = (memory_flags & (GEIST_MEMORY_HOST | GEIST_MEMORY_HOST_VISIBLE |
+                                           GEIST_MEMORY_MAPPED)) != 0;
+    const bool device   = !host_req && (((memory_flags & GEIST_MEMORY_DEVICE) != 0 &&
+                                         (role != GEIST_BUFFER_SCRATCH || st->scratch_device)) ||
+                                        role == GEIST_BUFFER_KV_CACHE);
     struct geist_buffer *buf = geist_backend_alloc(be, sizeof(*buf), alignof(struct geist_buffer));
     if (buf == nullptr) {
         geist_backend_set_error(be, GEIST_E_OOM, "cuda: buffer handle alloc failed");
@@ -251,6 +380,9 @@ static void cu_destroy(struct geist_backend *be) {
                         st,
                         st->fn.MemHostGetDevicePointer(&buf->dev, buf->host, 0),
                         "cuMemHostGetDevicePointer");
+            if (s == GEIST_OK) {
+                s = cu_pinned_add(be, st, buf);
+            }
             if (s != GEIST_OK) {
                 (void) st->fn.MemFreeHost(buf->host);
             }
@@ -275,6 +407,7 @@ static void cu_buffer_destroy(struct geist_backend *be, struct geist_buffer *buf
             (void) st->fn.MemFree(buf->dev);
             break;
         case CU_BUF_HOST:
+            cu_pinned_remove(st, buf->host);
             (void) st->fn.MemFreeHost(buf->host);
             break;
         case CU_BUF_ALIAS:
@@ -284,8 +417,10 @@ static void cu_buffer_destroy(struct geist_backend *be, struct geist_buffer *buf
     geist_backend_free(be, buf);
 }
 
-/* Host-only for now: no device address, so a kernel refuses it. Weights
- * reach the GPU through resolve_weight copies (a later phase). */
+/* Inside a pinned allocation (a scratch pool slot, a weight arena tensor)
+ * the buffer gets that memory's device address; elsewhere (the GGUF mmap)
+ * it is host-only and kernels refuse it: matrices reach the GPU through
+ * resolve_weight's copies. */
 [[nodiscard]] static enum geist_status cu_buffer_create_aliased(struct geist_backend  *be,
                                                                 void                  *host_ptr,
                                                                 size_t                 n_bytes,
@@ -302,6 +437,7 @@ static void cu_buffer_destroy(struct geist_backend *be, struct geist_buffer *buf
     }
     *buf = (struct geist_buffer) {.owner        = be->state,
                                   .kind         = CU_BUF_ALIAS,
+                                  .dev          = cu_pinned_dev(be->state, host_ptr, n_bytes),
                                   .host         = host_ptr,
                                   .bytes        = n_bytes,
                                   .role         = role,
@@ -393,7 +529,9 @@ cu_buffer_download(size_t n_bytes, uint8_t dst[static n_bytes], const struct gei
     if (n_bytes == 0) {
         return GEIST_OK;
     }
-    if (dst->dev == 0 && src->dev == 0) { /* both aliased host memory */
+    /* Host-visible bytes are copied by the CPU (no kernel is in flight),
+     * VRAM by the driver. */
+    if (dst->host != nullptr && src->host != nullptr) {
         memmove((uint8_t *) dst->host + dst_offset,
                 (const uint8_t *) src->host + src_offset,
                 n_bytes);
@@ -403,7 +541,7 @@ cu_buffer_download(size_t n_bytes, uint8_t dst[static n_bytes], const struct gei
     if (s != GEIST_OK) {
         return s;
     }
-    if (src->dev == 0) {
+    if (src->host != nullptr) {
         return cu_call(st->backend,
                        st,
                        st->fn.MemcpyHtoD(dst->dev + dst_offset,
@@ -411,7 +549,7 @@ cu_buffer_download(size_t n_bytes, uint8_t dst[static n_bytes], const struct gei
                                          n_bytes),
                        "cuMemcpyHtoD");
     }
-    if (dst->dev == 0) {
+    if (dst->host != nullptr) {
         return cu_call(st->backend,
                        st,
                        st->fn.MemcpyDtoH(
@@ -433,36 +571,46 @@ static void cu_buffer_unmap(struct geist_buffer *buf) {
     (void) buf;
 }
 
-/* ---- Primitives --------------------------------------------------------- */
+/* ---- Launches ----------------------------------------------------------- */
 
-/* The device address of a contiguous F32 DENSE tensor and its element
- * count, or 0 when the view is malformed, runs past its buffer or lives in
- * host-only (aliased) memory. */
-[[nodiscard]] static CUdeviceptr cu_f32(const struct geist_tensor *t, size_t *out_n) {
-    size_t n = 0, bytes = 0, end = 0;
-    if (t == nullptr || t->buffer == nullptr || t->buffer->dev == 0 ||
-        t->dtype != GEIST_DTYPE_F32 || t->layout != GEIST_LAYOUT_DENSE ||
-        geist_tensor_elems(t, &n) || ckd_mul(&bytes, n, sizeof(float)) ||
-        ckd_add(&end, t->offset, bytes) || end > t->buffer->bytes ||
-        t->offset % sizeof(float) != 0) {
-        return 0;
+constexpr unsigned int CU_ROW_BLOCK  = 256; /* rmsnorm: threads per row */
+constexpr unsigned int CU_ATTN_BLOCK = 128; /* attention: threads per (row, head) */
+constexpr size_t       CU_ATTN_DPT   = 4;   /* ops.cu ATTN_DPT */
+constexpr unsigned int CU_LIN_WARPS  = 4;   /* linear.cu LIN_WARPS */
+constexpr unsigned int CU_LIN_ROWS   = 8;   /* linear.cu LIN_ROWS */
+constexpr unsigned int CU_GRID_MAX_X = 0x7fffffffu;
+constexpr unsigned int CU_GRID_MAX_Y = 0xffffu;
+
+/* Launch fn on a gx x gy grid of bx threads and wait for it.
+ * ponytail: a sync per launch (see the file comment). */
+[[nodiscard]] static enum geist_status cu_launch(struct cu_state *st,
+                                                 CUfunction       fn,
+                                                 size_t           gx,
+                                                 size_t           gy,
+                                                 unsigned int     bx,
+                                                 void            *params[static 1],
+                                                 const char      *what) {
+    if (gx == 0 || gy == 0 || gx > CU_GRID_MAX_X || gy > CU_GRID_MAX_Y) {
+        geist_backend_set_error(
+                st->backend, GEIST_E_INVALID_ARG, "cuda: %s: grid out of range", what);
+        return GEIST_E_INVALID_ARG;
     }
-    *out_n = n;
-    return t->buffer->dev + t->offset;
-}
-
-/* Launch a 1-D grid-stride kernel over n elements and wait for it. */
-[[nodiscard]] static enum geist_status cu_launch_1d(
-        struct cu_state *st, CUfunction fn, size_t n, void *params[static 1], const char *what) {
-    const size_t       blocks = (n + CU_BLOCK - 1) / CU_BLOCK;
-    const unsigned int grid   = blocks < CU_MAX_GRID ? (unsigned int) blocks : CU_MAX_GRID;
-    enum geist_status  s      = cu_enter(st);
+    enum geist_status s = cu_enter(st);
     if (s == GEIST_OK) {
-        s = cu_call(
-                st->backend,
-                st,
-                st->fn.LaunchKernel(fn, grid, 1, 1, CU_BLOCK, 1, 1, 0, nullptr, params, nullptr),
-                what);
+        s = cu_call(st->backend,
+                    st,
+                    st->fn.LaunchKernel(fn,
+                                        (unsigned int) gx,
+                                        (unsigned int) gy,
+                                        1,
+                                        bx,
+                                        1,
+                                        1,
+                                        0,
+                                        nullptr,
+                                        params,
+                                        nullptr),
+                    what);
     }
     if (s == GEIST_OK) {
         s = cu_call(st->backend, st, st->fn.CtxSynchronize(), what);
@@ -470,64 +618,198 @@ static void cu_buffer_unmap(struct geist_buffer *buf) {
     return s;
 }
 
+/* A 1-D grid-stride kernel over n elements. */
+[[nodiscard]] static enum geist_status cu_launch_1d(
+        struct cu_state *st, CUfunction fn, size_t n, void *params[static 1], const char *what) {
+    const size_t blocks = (n + CU_BLOCK - 1) / CU_BLOCK;
+    return cu_launch(
+            st, fn, blocks < CU_MAX_GRID ? blocks : CU_MAX_GRID, 1, CU_BLOCK, params, what);
+}
+
+/* ---- Tensor views ------------------------------------------------------- */
+
+/* The device address of a contiguous DENSE tensor of `dtype` (elements of
+ * `elem` bytes) and its element count, or 0 when the view is malformed,
+ * runs past its buffer or has no device address (host-only memory). */
+[[nodiscard]] static CUdeviceptr
+cu_view(const struct geist_tensor *t, enum geist_dtype dtype, size_t elem, size_t *out_n) {
+    size_t n = 0, bytes = 0, end = 0;
+    if (t == nullptr || t->buffer == nullptr || t->buffer->dev == 0 || t->dtype != dtype ||
+        t->layout != GEIST_LAYOUT_DENSE || geist_tensor_elems(t, &n) || ckd_mul(&bytes, n, elem) ||
+        ckd_add(&end, t->offset, bytes) || end > t->buffer->bytes || t->offset % elem != 0) {
+        return 0;
+    }
+    *out_n = n;
+    return t->buffer->dev + t->offset;
+}
+
+[[nodiscard]] static CUdeviceptr cu_f32(const struct geist_tensor *t, size_t *out_n) {
+    return cu_view(t, GEIST_DTYPE_F32, sizeof(float), out_n);
+}
+
+/* m rows of `cols` F32 elements, row r at r * *out_stride: the device
+ * address of row 0, or 0 when the rows run past the buffer or the view has
+ * no device address. The stride is the tensor's second-to-last one (its
+ * row pitch), `cols` for a 1-D view. */
+[[nodiscard]] static CUdeviceptr
+cu_rows(size_t m, size_t cols, const struct geist_tensor *t, size_t *out_stride) {
+    if (t == nullptr || t->buffer == nullptr || t->buffer->dev == 0 ||
+        t->dtype != GEIST_DTYPE_F32 || t->layout != GEIST_LAYOUT_DENSE || t->ndim < 1 || m == 0 ||
+        t->offset % sizeof(float) != 0) {
+        return 0;
+    }
+    const int64_t pitch = t->ndim >= 2 ? t->stride[t->ndim - 2] : (int64_t) cols;
+    size_t        last = 0, elems = 0, bytes = 0, end = 0;
+    if (pitch < (int64_t) cols || ckd_mul(&last, m - 1, (size_t) pitch) ||
+        ckd_add(&elems, last, cols) || ckd_mul(&bytes, elems, sizeof(float)) ||
+        ckd_add(&end, t->offset, bytes) || end > t->buffer->bytes) {
+        return 0;
+    }
+    *out_stride = (size_t) pitch;
+    return t->buffer->dev + t->offset;
+}
+
+[[nodiscard]] static enum geist_status cu_bad(struct geist_backend *be, const char *op) {
+    geist_backend_set_error(be, GEIST_E_INVALID_ARG, "cuda: %s: bad inputs", op);
+    return GEIST_E_INVALID_ARG;
+}
+
+/* ---- Primitives --------------------------------------------------------- */
+
+/* y = f(a, b) elementwise, a, b and y of one size. */
+[[nodiscard]] static enum geist_status cu_binary(struct geist_backend      *be,
+                                                 CUfunction                 fn,
+                                                 const struct geist_tensor *a,
+                                                 const struct geist_tensor *b,
+                                                 struct geist_tensor       *y,
+                                                 const char                *op) {
+    size_t      na = 0, nb = 0, ny = 0;
+    CUdeviceptr pa = cu_f32(a, &na), pb = cu_f32(b, &nb), py = cu_f32(y, &ny);
+    if (pa == 0 || pb == 0 || py == 0 || na != nb || na != ny) {
+        return cu_bad(be, op);
+    }
+    unsigned long long n        = na;
+    void              *params[] = {&pa, &pb, &py, &n};
+    return cu_launch_1d(be->state, fn, na, params, op);
+}
+
+/* y = f(x) elementwise. */
+[[nodiscard]] static enum geist_status cu_unary(struct geist_backend      *be,
+                                                CUfunction                 fn,
+                                                const struct geist_tensor *x,
+                                                struct geist_tensor       *y,
+                                                const char                *op) {
+    size_t      nx = 0, ny = 0;
+    CUdeviceptr px = cu_f32(x, &nx), py = cu_f32(y, &ny);
+    if (px == 0 || py == 0 || nx != ny) {
+        return cu_bad(be, op);
+    }
+    unsigned long long n        = nx;
+    void              *params[] = {&px, &py, &n};
+    return cu_launch_1d(be->state, fn, nx, params, op);
+}
+
 [[nodiscard]] static enum geist_status cu_add(struct geist_backend      *be,
                                               const struct geist_tensor *a,
                                               const struct geist_tensor *b,
                                               struct geist_tensor       *y) {
-    size_t      na = 0, nb = 0, ny = 0;
-    CUdeviceptr pa = cu_f32(a, &na), pb = cu_f32(b, &nb), py = cu_f32(y, &ny);
-    if (pa == 0 || pb == 0 || py == 0 || na != nb || na != ny) {
-        geist_backend_set_error(be, GEIST_E_INVALID_ARG, "cuda: add: bad inputs");
-        return GEIST_E_INVALID_ARG;
-    }
-    unsigned long long n        = na;
-    void              *params[] = {&pa, &pb, &py, &n};
-    struct cu_state   *st       = be->state;
-    return cu_launch_1d(st, st->k_add_f32, na, params, "add");
-}
-
-[[nodiscard]] static enum geist_status cu_unimplemented(struct geist_backend *be, const char *op) {
-    geist_backend_set_error(be, GEIST_E_UNSUPPORTED, "cuda: %s not implemented yet", op);
-    return GEIST_E_UNSUPPORTED;
-}
-
-[[nodiscard]] static enum geist_status cu_rmsnorm(struct geist_backend      *be,
-                                                  const struct geist_tensor *x,
-                                                  const struct geist_tensor *w,
-                                                  float                      eps,
-                                                  struct geist_tensor       *y) {
-    (void) x, (void) w, (void) eps, (void) y;
-    return cu_unimplemented(be, "rmsnorm");
+    return cu_binary(be, ((struct cu_state *) be->state)->k_add_f32, a, b, y, "add");
 }
 
 [[nodiscard]] static enum geist_status cu_mul(struct geist_backend      *be,
                                               const struct geist_tensor *a,
                                               const struct geist_tensor *b,
                                               struct geist_tensor       *y) {
-    (void) a, (void) b, (void) y;
-    return cu_unimplemented(be, "mul");
-}
-
-[[nodiscard]] static enum geist_status
-cu_gelu_tanh(struct geist_backend *be, const struct geist_tensor *x, struct geist_tensor *y) {
-    (void) x, (void) y;
-    return cu_unimplemented(be, "gelu_tanh");
+    return cu_binary(be, ((struct cu_state *) be->state)->k_mul_f32, a, b, y, "mul");
 }
 
 [[nodiscard]] static enum geist_status
 cu_silu(struct geist_backend *be, const struct geist_tensor *x, struct geist_tensor *y) {
-    (void) x, (void) y;
-    return cu_unimplemented(be, "silu");
+    return cu_unary(be, ((struct cu_state *) be->state)->k_silu_f32, x, y, "silu");
 }
 
+[[nodiscard]] static enum geist_status
+cu_gelu_tanh(struct geist_backend *be, const struct geist_tensor *x, struct geist_tensor *y) {
+    return cu_unary(be, ((struct cu_state *) be->state)->k_gelu_tanh_f32, x, y, "gelu_tanh");
+}
+
+[[nodiscard]] static enum geist_status cu_scale_f32(struct geist_backend      *be,
+                                                    const struct geist_tensor *x,
+                                                    float                      scale,
+                                                    struct geist_tensor       *y) {
+    size_t      nx = 0, ny = 0;
+    CUdeviceptr px = cu_f32(x, &nx), py = cu_f32(y, &ny);
+    if (px == 0 || py == 0 || nx != ny) {
+        return cu_bad(be, "scale_f32");
+    }
+    unsigned long long n        = nx;
+    void              *params[] = {&px, &scale, &py, &n};
+    struct cu_state   *st       = be->state;
+    return cu_launch_1d(st, st->k_scale_f32, nx, params, "scale_f32");
+}
+
+/* y = x + b, b one row of x's last dimension. */
+[[nodiscard]] static enum geist_status cu_add_bias(struct geist_backend      *be,
+                                                   const struct geist_tensor *x,
+                                                   const struct geist_tensor *b,
+                                                   struct geist_tensor       *y) {
+    size_t      nx = 0, nb = 0, ny = 0;
+    CUdeviceptr px = cu_f32(x, &nx), pb = cu_f32(b, &nb), py = cu_f32(y, &ny);
+    if (px == 0 || pb == 0 || py == 0 || nx != ny || nb == 0 ||
+        (size_t) x->shape[x->ndim - 1] != nb || nx % nb != 0) {
+        return cu_bad(be, "add_bias");
+    }
+    unsigned long long n = nx, cols = nb;
+    void              *params[] = {&px, &pb, &py, &n, &cols};
+    struct cu_state   *st       = be->state;
+    return cu_launch_1d(st, st->k_add_bias_f32, nx, params, "add_bias");
+}
+
+/* Per row of x's last dimension; w one such row. */
+[[nodiscard]] static enum geist_status cu_rmsnorm(struct geist_backend      *be,
+                                                  const struct geist_tensor *x,
+                                                  const struct geist_tensor *w,
+                                                  float                      eps,
+                                                  struct geist_tensor       *y) {
+    size_t      nx = 0, nw = 0, ny = 0;
+    CUdeviceptr px = cu_f32(x, &nx), pw = cu_f32(w, &nw), py = cu_f32(y, &ny);
+    if (px == 0 || pw == 0 || py == 0 || nx != ny || nw == 0 ||
+        (size_t) x->shape[x->ndim - 1] != nw || nx % nw != 0) {
+        return cu_bad(be, "rmsnorm");
+    }
+    unsigned long long feat     = nw;
+    void              *params[] = {&px, &pw, &py, &feat, &eps};
+    struct cu_state   *st       = be->state;
+    return cu_launch(st, st->k_rmsnorm_f32, nx / nw, 1, CU_ROW_BLOCK, params, "rmsnorm");
+}
+
+/* x [seq, heads, head_dim] in place; cos/sin [seq, n_rot] (rope_apply). */
 [[nodiscard]] static enum geist_status cu_rope_apply(struct geist_backend      *be,
                                                      struct geist_tensor       *x,
                                                      const struct geist_tensor *cos,
                                                      const struct geist_tensor *sin) {
-    (void) x, (void) cos, (void) sin;
-    return cu_unimplemented(be, "rope_apply");
+    size_t      nx = 0, nc = 0, ns = 0;
+    CUdeviceptr px = cu_f32(x, &nx), pc = cu_f32(cos, &nc), ps = cu_f32(sin, &ns);
+    if (px == 0 || pc == 0 || ps == 0 || x->ndim != 3) {
+        return cu_bad(be, "rope_apply");
+    }
+    const size_t seq = (size_t) x->shape[0], heads = (size_t) x->shape[1];
+    const size_t head_dim = (size_t) x->shape[2];
+    const size_t n_rot    = (size_t) cos->shape[cos->ndim - 1];
+    size_t       need     = 0;
+    if (n_rot == 0 || n_rot % 2 != 0 || n_rot > head_dim || ckd_mul(&need, seq, n_rot) ||
+        nc < need || ns < need) {
+        geist_backend_set_error(
+                be, GEIST_E_INVALID_ARG, "cuda: rope_apply: cos/sin do not cover x");
+        return GEIST_E_INVALID_ARG;
+    }
+    unsigned long long a[]      = {seq, heads, head_dim, n_rot};
+    void              *params[] = {&px, &pc, &ps, &a[0], &a[1], &a[2], &a[3]};
+    struct cu_state   *st       = be->state;
+    return cu_launch_1d(st, st->k_rope_f32, seq * heads * (n_rot / 2), params, "rope_apply");
 }
 
+/* q [n_q, hq, d], k and v [n_kv, hkv, d] (F32, or both F16), out like q. */
 [[nodiscard]] static enum geist_status cu_attention(struct geist_backend      *be,
                                                     const struct geist_tensor *q,
                                                     const struct geist_tensor *k,
@@ -535,8 +817,336 @@ cu_silu(struct geist_backend *be, const struct geist_tensor *x, struct geist_ten
                                                     size_t                     q_offset,
                                                     size_t                     sliding_window,
                                                     struct geist_tensor       *out) {
-    (void) q, (void) k, (void) v, (void) q_offset, (void) sliding_window, (void) out;
-    return cu_unimplemented(be, "attention");
+    const bool       f16  = k != nullptr && k->dtype == GEIST_DTYPE_F16;
+    const size_t     kvb  = f16 ? sizeof(uint16_t) : sizeof(float);
+    enum geist_dtype kvdt = f16 ? GEIST_DTYPE_F16 : GEIST_DTYPE_F32;
+    size_t           nq = 0, nk = 0, nv = 0, no = 0;
+    CUdeviceptr      pq = cu_f32(q, &nq), pk = cu_view(k, kvdt, kvb, &nk),
+                     pv = cu_view(v, kvdt, kvb, &nv), po = cu_f32(out, &no);
+    if (pq == 0 || pk == 0 || pv == 0 || po == 0 || q->ndim != 3 || k->ndim != 3 || v->ndim != 3 ||
+        out->ndim != 3) {
+        return cu_bad(be, "attention");
+    }
+    const size_t n_q = (size_t) q->shape[0], hq = (size_t) q->shape[1], d = (size_t) q->shape[2];
+    const size_t n_kv = (size_t) k->shape[0], hkv = (size_t) k->shape[1];
+    if ((size_t) k->shape[2] != d || (size_t) v->shape[0] != n_kv || (size_t) v->shape[1] != hkv ||
+        (size_t) v->shape[2] != d || (size_t) out->shape[0] != n_q ||
+        (size_t) out->shape[1] != hq || (size_t) out->shape[2] != d || hq % hkv != 0) {
+        return cu_bad(be, "attention");
+    }
+    if (d > (size_t) CU_ATTN_BLOCK * CU_ATTN_DPT) {
+        geist_backend_set_error(be,
+                                GEIST_E_UNSUPPORTED,
+                                "cuda: attention: head_dim %zu > %zu",
+                                d,
+                                (size_t) CU_ATTN_BLOCK * CU_ATTN_DPT);
+        return GEIST_E_UNSUPPORTED;
+    }
+    unsigned long long a[]    = {n_kv, q_offset, hq, hkv, d, sliding_window};
+    int                is_f16 = f16 ? 1 : 0;
+    void *params[]      = {&pq, &pk, &pv, &po, &a[0], &a[1], &a[2], &a[3], &a[4], &a[5], &is_f16};
+    struct cu_state *st = be->state;
+    return cu_launch(st, st->k_attention, n_q * hq, 1, CU_ATTN_BLOCK, params, "attention");
+}
+
+/* ---- Weights ------------------------------------------------------------ */
+
+/* The linear.cu kernel and block geometry of a dtype; false for a dtype
+ * without one. */
+[[nodiscard]] static bool
+cu_wtype_of(uint16_t dtype, enum cu_wtype *type, size_t *block_elems, size_t *block_bytes) {
+    switch ((enum geist_dtype) dtype) {
+    case GEIST_DTYPE_F32:
+        *type = CU_W_F32, *block_elems = 1, *block_bytes = sizeof(float);
+        return true;
+    case GEIST_DTYPE_F16:
+        *type = CU_W_F16, *block_elems = 1, *block_bytes = sizeof(uint16_t);
+        return true;
+    case GEIST_DTYPE_Q8_0:
+        *type = CU_W_Q8_0, *block_elems = Q8_0_BLOCK_ELEMS, *block_bytes = Q8_0_BLOCK_BYTES;
+        return true;
+    case GEIST_DTYPE_Q4_0:
+        *type = CU_W_Q4_0, *block_elems = Q4_0_BLOCK_ELEMS, *block_bytes = Q4_0_BLOCK_BYTES;
+        return true;
+    case GEIST_DTYPE_Q5_0:
+        *type = CU_W_Q5_0, *block_elems = Q5_0_BLOCK_ELEMS, *block_bytes = Q5_0_BLOCK_BYTES;
+        return true;
+    case GEIST_DTYPE_Q4_K:
+        *type = CU_W_Q4_K, *block_elems = Q4_K_BLOCK_ELEMS, *block_bytes = Q4_K_BLOCK_BYTES;
+        return true;
+    case GEIST_DTYPE_Q5_K:
+        *type = CU_W_Q5_K, *block_elems = Q5_K_BLOCK_ELEMS, *block_bytes = Q5_K_BLOCK_BYTES;
+        return true;
+    case GEIST_DTYPE_Q6_K:
+        *type = CU_W_Q6_K, *block_elems = Q6_K_BLOCK_ELEMS, *block_bytes = Q6_K_BLOCK_BYTES;
+        return true;
+    case GEIST_DTYPE_BF16:
+    case GEIST_DTYPE_I8:
+    case GEIST_DTYPE_U8:
+    case GEIST_DTYPE_Q4_1:
+    case GEIST_DTYPE_Q3_K:
+    case GEIST_DTYPE_IQ2_S:
+    case GEIST_DTYPE_IQ3_S:
+    case GEIST_DTYPE_TQ1_0:
+    case GEIST_DTYPE_TQ2_0:
+    case GEIST_DTYPE_I2_S:
+    case GEIST_DTYPE_IQ4_NL:
+    case GEIST_DTYPE_IQ4_XS:
+    case GEIST_DTYPE_BINARY:
+    case GEIST_DTYPE_TERNARY:
+    case GEIST_DTYPE_CUSTOM:
+    case GEIST_DTYPE_PQ2_0:
+    case GEIST_DTYPE_MXFP4:
+    case GEIST_DTYPE_COUNT:
+        break;
+    }
+    return false;
+}
+
+/* The VRAM copy of the weight whose host bytes start at raw, or nullptr.
+ * ponytail: a linear scan per linear call (a few hundred entries for a
+ * dense model); a hash on raw if MoE's thousands of experts need it. */
+[[nodiscard]] static const struct cu_weight *cu_weight_find(const struct cu_state *st,
+                                                            const void            *raw) {
+    for (size_t i = 0; i < st->n_weights; i++) {
+        if (st->weights[i].raw == raw) {
+            return &st->weights[i];
+        }
+    }
+    return nullptr;
+}
+
+/* y = x W^T for m rows on device addresses. */
+[[nodiscard]] static enum geist_status cu_linear_dev(struct cu_state        *st,
+                                                     const struct cu_weight *cw,
+                                                     size_t                  n_in,
+                                                     size_t                  n_out,
+                                                     size_t                  m,
+                                                     size_t                  x_stride,
+                                                     size_t                  y_stride,
+                                                     CUdeviceptr             x,
+                                                     CUdeviceptr             y) {
+    CUdeviceptr        w        = cw->dev;
+    unsigned long long a[]      = {n_in, n_out, m, cw->row_bytes, x_stride, y_stride};
+    void              *params[] = {&x, &w, &y, &a[0], &a[1], &a[2], &a[3], &a[4], &a[5]};
+    return cu_launch(st,
+                     st->k_linear[cw->type],
+                     (n_out + CU_LIN_WARPS - 1) / CU_LIN_WARPS,
+                     (m + CU_LIN_ROWS - 1) / CU_LIN_ROWS,
+                     CU_LIN_WARPS * 32,
+                     params,
+                     "linear");
+}
+
+[[nodiscard]] static enum geist_status cu_linear_t(struct geist_backend      *be,
+                                                   const struct geist_tensor *x,
+                                                   const struct geist_weight *w,
+                                                   const struct geist_tensor *t_w,
+                                                   size_t                     m,
+                                                   struct geist_tensor       *y) {
+    (void) t_w;
+    struct cu_state        *st = be->state;
+    const struct cu_weight *cw = w != nullptr ? cu_weight_find(st, w->raw) : nullptr;
+    if (cw == nullptr) {
+        return GEIST_E_UNSUPPORTED;
+    }
+    const size_t n_in = (size_t) w->n_in, n_out = (size_t) w->n_out;
+    size_t       xs = 0, ys = 0;
+    CUdeviceptr  px = cu_rows(m, n_in, x, &xs), py = cu_rows(m, n_out, y, &ys);
+    if (px == 0 || py == 0) {
+        return GEIST_E_UNSUPPORTED; /* host-only views: the resolved kernels stage them */
+    }
+    return cu_linear_dev(st, cw, n_in, n_out, m, xs, ys, px, py);
+}
+
+/* VRAM of at least `bytes` for the staged kernels. */
+[[nodiscard]] static enum geist_status cu_stage_reserve(struct cu_state *st, size_t bytes) {
+    if (st->stage_bytes >= bytes) {
+        return GEIST_OK;
+    }
+    if (st->stage != 0) {
+        (void) st->fn.MemFree(st->stage);
+        st->stage       = 0;
+        st->stage_bytes = 0;
+    }
+    const enum geist_status s =
+            cu_call(st->backend, st, st->fn.MemAlloc(&st->stage, bytes), "cuMemAlloc(stage)");
+    if (s == GEIST_OK) {
+        st->stage_bytes = bytes;
+    }
+    return s;
+}
+
+/* The resolver-installed host-pointer kernels: x up, the kernel, y down.
+ * No status channel (geist_weight.h): a failure zeroes y and says why on
+ * stderr, loud in the parity gate rather than silent garbage (as vulkan). */
+static void cu_w_mN(size_t                     m,
+                    const float               *x,
+                    const struct geist_weight *w,
+                    struct geist_backend      *be,
+                    float                     *y) {
+    struct cu_state        *st    = be->state;
+    const struct cu_weight *cw    = cu_weight_find(st, w->raw);
+    const size_t            n_in  = (size_t) w->n_in;
+    const size_t            n_out = (size_t) w->n_out;
+    size_t                  xb = 0, yb = 0, total = 0;
+    enum geist_status       s = GEIST_E_INVALID_STATE;
+    if (cw != nullptr && !ckd_mul(&xb, m, n_in * sizeof(float)) &&
+        !ckd_mul(&yb, m, n_out * sizeof(float)) && !ckd_add(&total, xb, yb)) {
+        s = cu_enter(st);
+        if (s == GEIST_OK) {
+            s = cu_stage_reserve(st, total);
+        }
+        if (s == GEIST_OK) {
+            s = cu_call(be, st, st->fn.MemcpyHtoD(st->stage, x, xb), "cuMemcpyHtoD");
+        }
+        if (s == GEIST_OK) {
+            s = cu_linear_dev(st, cw, n_in, n_out, m, n_in, n_out, st->stage, st->stage + xb);
+        }
+        if (s == GEIST_OK) {
+            s = cu_call(be, st, st->fn.MemcpyDtoH(y, st->stage + xb, yb), "cuMemcpyDtoH");
+        }
+    }
+    if (s != GEIST_OK) {
+        fprintf(stderr,
+                "geist cuda: linear failed (%s) — zeroing output\n",
+                geist_backend_errmsg(be));
+        memset(y, 0, m * n_out * sizeof(float));
+    }
+}
+
+static void
+cu_w_m1(const float *x, const struct geist_weight *w, struct geist_backend *be, float *y) {
+    cu_w_mN(1, x, w, be, y);
+}
+
+/* The registry slot for raw: the existing one (a reload may bring new
+ * bytes at the same address; the latest resolve wins) or a new one. */
+[[nodiscard]] static struct cu_weight *
+cu_weight_slot(struct geist_backend *be, struct cu_state *st, const void *raw) {
+    for (size_t i = 0; i < st->n_weights; i++) {
+        if (st->weights[i].raw == raw) {
+            (void) st->fn.MemFree(st->weights[i].dev);
+            st->weights[i].dev = 0;
+            return &st->weights[i];
+        }
+    }
+    if (st->n_weights == st->cap_weights) {
+        const size_t      cap = st->cap_weights == 0 ? 64 : 2 * st->cap_weights;
+        size_t            bytes;
+        struct cu_weight *nw = nullptr;
+        if (!ckd_mul(&bytes, cap, sizeof *nw)) {
+            nw = geist_backend_alloc(be, bytes, alignof(struct cu_weight));
+        }
+        if (nw == nullptr) {
+            return nullptr;
+        }
+        if (st->n_weights > 0) {
+            memcpy(nw, st->weights, st->n_weights * sizeof *nw);
+        }
+        geist_backend_free(be, st->weights);
+        st->weights     = nw;
+        st->cap_weights = cap;
+    }
+    struct cu_weight *slot = &st->weights[st->n_weights++];
+    *slot                  = (struct cu_weight) {.raw = raw};
+    return slot;
+}
+
+/* Copies the matrix to VRAM verbatim (linear.cu reads the GGUF layout) and
+ * installs the staged host-pointer kernels; fused->linear_t then runs it
+ * on device views. A dtype without a kernel, or a row that is not whole
+ * blocks, is GEIST_E_UNSUPPORTED, final (caps.resolve_weight_complete):
+ * the model refuses to load, naming the tensor. */
+[[nodiscard]] static enum geist_status cu_resolve_weight(struct geist_backend *be,
+                                                         struct geist_weight  *w) {
+    struct cu_state *st = be->state;
+    if (w == nullptr || w->raw == nullptr || w->n_in <= 0 || w->n_out <= 0 || w->raw_nbytes == 0u) {
+        return GEIST_E_INVALID_ARG;
+    }
+    if (!quant_weight_extent_ok(w)) {
+        return GEIST_E_FORMAT;
+    }
+    enum cu_wtype type;
+    size_t        be_elems = 0, be_bytes = 0;
+    const size_t  n_in = (size_t) w->n_in, n_out = (size_t) w->n_out;
+    if (!cu_wtype_of(w->dtype, &type, &be_elems, &be_bytes) || n_in % be_elems != 0) {
+        geist_backend_set_error(be,
+                                GEIST_E_UNSUPPORTED,
+                                "cuda: no kernel for weight dtype %u (%zux%zu)",
+                                (unsigned) w->dtype,
+                                n_out,
+                                n_in);
+        return GEIST_E_UNSUPPORTED;
+    }
+    const size_t row_bytes = n_in / be_elems * be_bytes;
+    size_t       bytes     = 0;
+    if (ckd_mul(&bytes, row_bytes, n_out) || bytes > w->raw_nbytes) {
+        geist_backend_set_error(be, GEIST_E_FORMAT, "cuda: weight is shorter than its shape");
+        return GEIST_E_FORMAT;
+    }
+    enum geist_status s = cu_enter(st);
+    if (s != GEIST_OK) {
+        return s;
+    }
+    struct cu_weight *slot = cu_weight_slot(be, st, w->raw);
+    if (slot == nullptr) {
+        geist_backend_set_error(be, GEIST_E_OOM, "cuda: weight table alloc failed");
+        return GEIST_E_OOM;
+    }
+    slot->type      = type;
+    slot->row_bytes = row_bytes;
+    s               = cu_call(be, st, st->fn.MemAlloc(&slot->dev, bytes), "cuMemAlloc(weight)");
+    if (s == GEIST_OK) {
+        s = cu_call(be, st, st->fn.MemcpyHtoD(slot->dev, w->raw, bytes), "cuMemcpyHtoD(weight)");
+    }
+    if (s != GEIST_OK) {
+        if (slot->dev != 0) {
+            (void) st->fn.MemFree(slot->dev);
+        }
+        *slot = st->weights[--st->n_weights]; /* drop it: no stale entry */
+        return s;
+    }
+    w->linear_m1 = cu_w_m1;
+    w->linear_mN = cu_w_mN;
+    return GEIST_OK;
+}
+
+/* ---- Fused -------------------------------------------------------------- */
+
+/* Greedy argmax over a [1, n] row on the device; one int comes back. */
+[[nodiscard]] static enum geist_status
+cu_argmax_f32(struct geist_backend *be, const struct geist_tensor *logits, int32_t *out_index) {
+    struct cu_state *st = be->state;
+    size_t           n  = 0;
+    CUdeviceptr      px = cu_f32(logits, &n);
+    if (px == 0 || out_index == nullptr || n > (size_t) INT32_MAX) {
+        return GEIST_E_UNSUPPORTED; /* the arch scans on the host */
+    }
+    enum geist_status s = cu_enter(st);
+    if (s == GEIST_OK && st->argmax_out == 0) {
+        s = cu_call(be, st, st->fn.MemAlloc(&st->argmax_out, sizeof(int32_t)), "cuMemAlloc");
+    }
+    unsigned long long nn       = n;
+    CUdeviceptr        out      = st->argmax_out;
+    void              *params[] = {&px, &nn, &out};
+    if (s == GEIST_OK) {
+        s = cu_launch(st, st->k_argmax_f32, 1, 1, 1024, params, "argmax");
+    }
+    if (s == GEIST_OK) {
+        s = cu_call(be,
+                    st,
+                    st->fn.MemcpyDtoH(out_index, st->argmax_out, sizeof(int32_t)),
+                    "cuMemcpyDtoH");
+    }
+    return s;
+}
+
+/* Plan-bound probes: argmax only; every fused FFN / attention op is the
+ * arch's decomposition into the primitives. */
+static bool cu_fused_supported(struct geist_backend *be, const struct geist_fusion_query *q) {
+    (void) be;
+    return q != nullptr && q->op == GEIST_FUSED_ARGMAX_F32;
 }
 
 /* ---- Tables ------------------------------------------------------------- */
@@ -552,12 +1162,37 @@ static const struct geist_backend_vtbl cu_vtbl =
                            cu_buffer_unmap,
                            .create             = cu_create,
                            .buffer_create_view = cu_buffer_create_view,
-                           .buffer_copy        = cu_buffer_copy);
+                           .buffer_copy        = cu_buffer_copy,
+                           .resolve_weight     = cu_resolve_weight);
 
-static const struct geist_backend_primitives cu_prims = GEIST_BACKEND_PRIMS(
-        cu_rmsnorm, cu_add, cu_mul, cu_gelu_tanh, cu_silu, cu_rope_apply, cu_attention);
+static const struct geist_backend_primitives cu_prims =
+        GEIST_BACKEND_PRIMS(cu_rmsnorm,
+                            cu_add,
+                            cu_mul,
+                            cu_gelu_tanh,
+                            cu_silu,
+                            cu_rope_apply,
+                            cu_attention,
+                            .scale_f32 = cu_scale_f32,
+                            .add_bias  = cu_add_bias);
 
-/* Caps all off: no fused table, no device weight copies, no KV f16 path
- * yet. The phases that add those turn their bits on. */
+static const struct geist_backend_fused cu_fused = {
+        .supported  = cu_fused_supported,
+        .linear_t   = cu_linear_t,
+        .argmax_f32 = cu_argmax_f32,
+};
+
+/* Weights: matrices are copied to VRAM by resolve_weight straight from the
+ * mmap (weights_device_copy); the rest (norms, rope rows) lives in the
+ * backend arena, pinned host memory the kernels read in place
+ * (weights_need_backend_arena). FP32 KV only (no kv_append_f16 yet). */
 const struct geist_backend_descriptor geist_backend_cuda =
-        GEIST_BACKEND_DESCRIPTOR("cuda", cu_vtbl, cu_prims, .memory_info = cu_memory_info);
+        GEIST_BACKEND_DESCRIPTOR("cuda",
+                                 cu_vtbl,
+                                 cu_prims,
+                                 .memory_info = cu_memory_info,
+                                 .fused       = &cu_fused,
+                                 .caps        = {.weights_need_backend_arena = true,
+                                                 .weights_device_copy        = true,
+                                                 .resolve_weight_complete    = true,
+                                                 .preferred_kv_mode          = GEIST_KV_FP32});
