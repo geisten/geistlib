@@ -513,7 +513,11 @@ __device__ void gemvq_row_body(const signed char *__restrict__ qx, const float *
  * .. + 3; C row = lane / 4, columns 2 (lane % 4) and + 1.
  * Measured on the 2080 Ti (Q4_K 512 x 5120 x 5120): the mma alone reach
  * ~150 TOPS. Folding the K-quants' integer scales into int32 sums (x per
- * 256) was no faster and took 70 more registers. */
+ * 256) was no faster and took 70 more registers. A second shared stage
+ * (written while the other computes, one barrier a stage; no cp.async on
+ * sm_75) was slower: Q4_K 5120x5120 728 -> 926 us at k 64 (40 KB, one
+ * block a SM), 888 us at k 32 (23 KB): two blocks a SM already hide each
+ * other's barriers. */
 #ifndef MQ_M
 #define MQ_M 128
 #endif
