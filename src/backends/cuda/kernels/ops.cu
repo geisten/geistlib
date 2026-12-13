@@ -49,6 +49,16 @@ extern "C" __global__ void geist_silu_f32(const float *x, float *y, u64 n) {
     }
 }
 
+/* silu(x) * z: geist_silu_f32's formula, then geist_mul_f32's product. */
+extern "C" __global__ void geist_silu_mul_f32(const float *x, const float *z, float *y, u64 n) {
+    GRID_LOOP(i, n) {
+        const float xi = x[i];
+        const float e  = expf(-fabsf(xi));
+        const float si = xi >= 0.0f ? xi / (1.0f + e) : (xi * e) / (1.0f + e);
+        y[i]           = si * z[i];
+    }
+}
+
 extern "C" __global__ void geist_gelu_tanh_f32(const float *x, float *y, u64 n) {
     const float K0 = 0.7978845608028654f; /* sqrt(2/pi) */
     const float K1 = 0.044715f;

@@ -175,6 +175,7 @@ static void cu_destroy_state(struct geist_backend *be, struct cu_state *st) {
             {&st->k_scale_f32, st->ops_mod, "geist_scale_f32"},
             {&st->k_add_bias_f32, st->ops_mod, "geist_add_bias_f32"},
             {&st->k_silu_f32, st->ops_mod, "geist_silu_f32"},
+            {&st->k_silu_mul_f32, st->ops_mod, "geist_silu_mul_f32"},
             {&st->k_gelu_tanh_f32, st->ops_mod, "geist_gelu_tanh_f32"},
             {&st->k_rmsnorm_f32, st->ops_mod, "geist_rmsnorm_f32"},
             {&st->k_rope_f32, st->ops_mod, "geist_rope_f32"},
@@ -1118,7 +1119,8 @@ cu_wtype_of(uint16_t dtype, enum cu_wtype *type, size_t *block_elems, size_t *bl
     CUdeviceptr        qx = st->q8, dx = st->q8 + (qb + 15) / 16 * 16;
     unsigned long long qa[] = {n_in, m, x_stride};
     void              *qp[] = {&x, &qx, &dx, &qa[0], &qa[1], &qa[2]};
-    s = cu_launch(st, st->k_quant_q8, (m * nc + 7) / 8, 1, 256, qp, "quant_q8");
+    s = st->q8_reuse ? GEIST_OK
+                     : cu_launch(st, st->k_quant_q8, (m * nc + 7) / 8, 1, 256, qp, "quant_q8");
     if (s != GEIST_OK) {
         return s;
     }
@@ -1161,7 +1163,8 @@ cu_wtype_of(uint16_t dtype, enum cu_wtype *type, size_t *block_elems, size_t *bl
     CUdeviceptr        qx = st->q8, dx = st->q8 + (qb + 15) / 16 * 16;
     unsigned long long qa[] = {n_in, m, x_stride};
     void              *qp[] = {&x, &qx, &dx, &qa[0], &qa[1], &qa[2]};
-    s                       = cu_launch(st, st->k_quant_q8, (m * nb + 7) / 8, 1, 256, qp, "quant");
+    s = st->q8_reuse ? GEIST_OK
+                     : cu_launch(st, st->k_quant_q8, (m * nb + 7) / 8, 1, 256, qp, "quant");
     if (s != GEIST_OK) {
         return s;
     }
@@ -1276,6 +1279,89 @@ cu_wtype_of(uint16_t dtype, enum cu_wtype *type, size_t *block_elems, size_t *bl
         return GEIST_E_UNSUPPORTED; /* host-only views: the resolved kernels stage them */
     }
     return cu_linear_dev(st, cw, n_in, n_out, m, xs, ys, px, py);
+}
+
+/* y_i = x w_i^T for weights that all take int8 activations: x is
+ * quantized once (st->q8) and each product reuses it. Anything else
+ * returns GEIST_E_UNSUPPORTED before any work (the caller runs linear_t). */
+[[nodiscard]] static enum geist_status cu_linear_multi(struct geist_backend      *be,
+                                                       const struct geist_tensor *x,
+                                                       size_t                     n,
+                                                       const struct geist_weight *w[static n],
+                                                       size_t                     m,
+                                                       struct geist_tensor       *y[static n]) {
+    struct cu_state        *st = be->state;
+    const struct cu_weight *cw[3];
+    CUdeviceptr             py[3];
+    size_t                  ys[3], xs = 0;
+    if (n > 3 || w[0] == nullptr) {
+        return GEIST_E_UNSUPPORTED;
+    }
+    const size_t n_in = (size_t) w[0]->n_in;
+    const bool   mmq  = m > CU_LIN_ROWS;
+    CUdeviceptr  px   = cu_rows(m, n_in, x, &xs);
+    for (size_t i = 0; i < n; i++) {
+        cw[i] = w[i] != nullptr ? cu_weight_find(st, w[i]->raw) : nullptr;
+        py[i] = cw[i] != nullptr ? cu_rows(m, (size_t) w[i]->n_out, y[i], &ys[i]) : 0;
+        if (py[i] == 0 || px == 0 || (size_t) w[i]->n_in != n_in ||
+            st->k_gemvq[cw[i]->type] == nullptr) {
+            return GEIST_E_UNSUPPORTED;
+        }
+    }
+    if (n_in % 32 != 0 || geist_env_flag("GEIST_CUDA_F32_GEMV", false) ||
+        (mmq && (n_in % 256 != 0 || !geist_env_flag("GEIST_CUDA_MMQ", true)))) {
+        return GEIST_E_UNSUPPORTED;
+    }
+    enum geist_status s = GEIST_OK;
+    for (size_t i = 0; i < n && s == GEIST_OK; i++) {
+        st->q8_reuse = i > 0;
+        s = cu_linear_dev(st, cw[i], n_in, (size_t) w[i]->n_out, m, xs, ys[i], px, py[i]);
+    }
+    st->q8_reuse = false;
+    return s;
+}
+
+[[nodiscard]] static enum geist_status cu_linear_t_pair(struct geist_backend      *be,
+                                                        const struct geist_tensor *x,
+                                                        const struct geist_weight *w0,
+                                                        const struct geist_tensor *t_w0,
+                                                        const struct geist_weight *w1,
+                                                        const struct geist_tensor *t_w1,
+                                                        size_t                     m,
+                                                        struct geist_tensor       *y0,
+                                                        struct geist_tensor       *y1) {
+    (void) t_w0;
+    (void) t_w1;
+    const struct geist_weight *w[] = {w0, w1};
+    struct geist_tensor       *y[] = {y0, y1};
+    return cu_linear_multi(be, x, 2, w, m, y);
+}
+
+[[nodiscard]] static enum geist_status cu_linear_t_triple(struct geist_backend      *be,
+                                                          const struct geist_tensor *x,
+                                                          const struct geist_weight *w0,
+                                                          const struct geist_tensor *t_w0,
+                                                          const struct geist_weight *w1,
+                                                          const struct geist_tensor *t_w1,
+                                                          const struct geist_weight *w2,
+                                                          const struct geist_tensor *t_w2,
+                                                          size_t                     m,
+                                                          struct geist_tensor       *y0,
+                                                          struct geist_tensor       *y1,
+                                                          struct geist_tensor       *y2) {
+    (void) t_w0;
+    (void) t_w1;
+    (void) t_w2;
+    const struct geist_weight *w[] = {w0, w1, w2};
+    struct geist_tensor       *y[] = {y0, y1, y2};
+    return cu_linear_multi(be, x, 3, w, m, y);
+}
+
+[[nodiscard]] static enum geist_status cu_silu_mul(struct geist_backend      *be,
+                                                   const struct geist_tensor *x,
+                                                   const struct geist_tensor *z,
+                                                   struct geist_tensor       *y) {
+    return cu_binary(be, ((struct cu_state *) be->state)->k_silu_mul_f32, x, z, y, "silu_mul");
 }
 
 /* VRAM of at least `bytes` for the staged kernels. */
@@ -1470,7 +1556,7 @@ cu_argmax_f32(struct geist_backend *be, const struct geist_tensor *logits, int32
  * arch's decomposition into the primitives. */
 static bool cu_fused_supported(struct geist_backend *be, const struct geist_fusion_query *q) {
     (void) be;
-    return q != nullptr && q->op == GEIST_FUSED_ARGMAX_F32;
+    return q != nullptr && (q->op == GEIST_FUSED_ARGMAX_F32 || q->op == GEIST_FUSED_SILU_MUL);
 }
 
 /* ---- Tables ------------------------------------------------------------- */
@@ -1501,9 +1587,12 @@ static const struct geist_backend_primitives cu_prims =
                             .add_bias  = cu_add_bias);
 
 static const struct geist_backend_fused cu_fused = {
-        .supported  = cu_fused_supported,
-        .linear_t   = cu_linear_t,
-        .argmax_f32 = cu_argmax_f32,
+        .supported       = cu_fused_supported,
+        .linear_t        = cu_linear_t,
+        .linear_t_pair   = cu_linear_t_pair,
+        .linear_t_triple = cu_linear_t_triple,
+        .silu_mul        = cu_silu_mul,
+        .argmax_f32      = cu_argmax_f32,
 };
 
 /* Weights: matrices are copied to VRAM by resolve_weight straight from the
