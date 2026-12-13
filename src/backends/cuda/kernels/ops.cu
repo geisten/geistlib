@@ -162,9 +162,13 @@ extern "C" __global__ void geist_rope_f32(float *x, const float *cs, const float
  * the running max and sum carried, the output accumulated unnormalized
  * and divided by the sum last. Each warp scores keys, each thread owns
  * head dims tid, tid + blockDim.x, ... */
+/* Split-K (flash decoding, #625 phase 3): with gridDim.y > 1 block y
+ * covers keys [s_lo + y * chunk, s_lo + (y + 1) * chunk) of its row and
+ * writes acc, max and sum unnormalized to part[(t * hq + h) * gridDim.y +
+ * y] (d + 2 floats each); geist_attention_combine merges them. */
 extern "C" __global__ void geist_attention(const float *q, const void *k, const void *v,
                                            float *out, u64 n_kv, u64 q_offset, u64 hq, u64 hkv,
-                                           u64 d, u64 window, int f16) {
+                                           u64 d, u64 window, int f16, float *part, u64 chunk) {
     __shared__ float  scores[ATTN_BLOCK];
     __shared__ float  redf[32];
     __shared__ double redd[32];
@@ -179,14 +183,25 @@ extern "C" __global__ void geist_attention(const float *q, const void *k, const 
     for (int r = 0; r < ATTN_DPT; r++) {
         acc[r] = 0.0f;
     }
-    if (n_kv == 0) {
+    const bool split = gridDim.y > 1;
+    float     *pv    = split ? part + ((t * hq + h) * gridDim.y + blockIdx.y) * (d + 2) : nullptr;
+    u64        s_lo  = window > 0 && q_pos + 1 > window ? q_pos + 1 - window : 0;
+    u64        s_hi  = n_kv == 0 ? 0 : q_pos < n_kv - 1 ? q_pos : n_kv - 1; /* inclusive */
+    if (split) {
+        const u64 lo = s_lo + blockIdx.y * chunk;
+        s_hi         = lo + chunk - 1 < s_hi ? lo + chunk - 1 : s_hi;
+        s_lo         = lo;
+    }
+    if (n_kv == 0 || s_lo > s_hi) {
         for (u64 i = threadIdx.x; i < d; i += blockDim.x) {
-            outv[i] = 0.0f;
+            (split ? pv : outv)[i] = 0.0f;
+        }
+        if (split && threadIdx.x == 0) {
+            pv[d]     = -INFINITY;
+            pv[d + 1] = 0.0f;
         }
         return;
     }
-    const u64 s_lo = window > 0 && q_pos + 1 > window ? q_pos + 1 - window : 0;
-    const u64 s_hi = q_pos < n_kv - 1 ? q_pos : n_kv - 1; /* inclusive */
     float     max_score = 0.0f;
     double    sum_exp   = 0.0;
     for (u64 b0 = s_lo; b0 <= s_hi; b0 += ATTN_BLOCK) {
@@ -246,12 +261,54 @@ extern "C" __global__ void geist_attention(const float *q, const void *k, const 
         }
         __syncthreads(); /* the next block's scores overwrite these */
     }
+    if (split) {
+        for (int r = 0; r < ATTN_DPT; r++) {
+            const u64 i = threadIdx.x + (u64) r * blockDim.x;
+            if (i < d) {
+                pv[i] = acc[r];
+            }
+        }
+        if (threadIdx.x == 0) {
+            pv[d]     = max_score;
+            pv[d + 1] = (float) sum_exp;
+        }
+        return;
+    }
     const float inv = sum_exp > 0.0 ? (float) (1.0 / sum_exp) : 0.0f;
     for (int r = 0; r < ATTN_DPT; r++) {
         const u64 i = threadIdx.x + (u64) r * blockDim.x;
         if (i < d) {
             outv[i] = sum_exp > 0.0 ? acc[r] * inv : 0.0f;
         }
+    }
+}
+
+/* One block per (row, head): out = sum_y acc_y e^(m_y - M) / sum_y s_y
+ * e^(m_y - M) over the n_split partials, M their max. */
+extern "C" __global__ void geist_attention_combine(const float *part, float *out, u64 n_split,
+                                                   u64 d) {
+    const float *p = part + (u64) blockIdx.x * n_split * (d + 2);
+    float        m = -INFINITY;
+    for (u64 y = 0; y < n_split; y++) {
+        m = fmaxf(m, p[y * (d + 2) + d]);
+    }
+    double sum = 0.0;
+    for (u64 y = 0; y < n_split; y++) {
+        const float *py = p + y * (d + 2);
+        if (py[d + 1] > 0.0f) {
+            sum += (double) py[d + 1] * (double) expf(fmaxf(py[d] - m, ATTN_EXP_FLOOR));
+        }
+    }
+    const float inv = sum > 0.0 ? (float) (1.0 / sum) : 0.0f;
+    for (u64 i = threadIdx.x; i < d; i += blockDim.x) {
+        float a = 0.0f;
+        for (u64 y = 0; y < n_split; y++) {
+            const float *py = p + y * (d + 2);
+            if (py[d + 1] > 0.0f) {
+                a += py[i] * expf(fmaxf(py[d] - m, ATTN_EXP_FLOOR));
+            }
+        }
+        out[(u64) blockIdx.x * d + i] = a * inv;
     }
 }
 

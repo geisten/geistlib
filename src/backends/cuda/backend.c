@@ -21,8 +21,11 @@
  * buffers. An aliased buffer inside a pinned allocation (scratch pool
  * slots, weight arena tensors) gets its device address; one elsewhere
  * (the GGUF mmap) is host-only and kernels refuse it.
- * ponytail: every launch synchronizes the context before it returns; one
- * stream per session and CUDA graphs for the decode step are phase 3.
+ * Launches go out on the legacy stream without waiting; the CPU waits
+ * (cu_sync) only before it touches memory a kernel may use: buffer_map, a
+ * host-only copy. GEIST_CUDA_SYNC=1 waits after every launch.
+ * ponytail: one stream, no CUDA graphs; graphs for the decode step when
+ * launch cost dominates.
  */
 #define GEIST_INTERNAL_BACKEND_LAYER
 
@@ -176,6 +179,7 @@ static void cu_destroy_state(struct geist_backend *be, struct cu_state *st) {
             {&st->k_rmsnorm_f32, st->ops_mod, "geist_rmsnorm_f32"},
             {&st->k_rope_f32, st->ops_mod, "geist_rope_f32"},
             {&st->k_attention, st->ops_mod, "geist_attention"},
+            {&st->k_attn_combine, st->ops_mod, "geist_attention_combine"},
             {&st->k_argmax_f32, st->ops_mod, "geist_argmax_f32"},
             {&st->k_linear[CU_W_F32], st->lin_mod, "geist_linear_f32"},
             {&st->k_gemm[CU_W_F32], st->lin_mod, "geist_gemm_f32"},
@@ -281,7 +285,8 @@ static void cu_destroy_state(struct geist_backend *be, struct cu_state *st) {
      * still maps it. */
     *st = (struct cu_state) {.backend        = be,
                              .scratch_device = geist_env_flag("GEIST_CUDA_SCRATCH_DEVICE", true),
-                             .managed        = geist_env_flag("GEIST_CUDA_MANAGED", true)};
+                             .managed        = geist_env_flag("GEIST_CUDA_MANAGED", true),
+                             .sync_each      = geist_env_flag("GEIST_CUDA_SYNC", false)};
     enum geist_status s = cu_load(be, st);
     if (s == GEIST_OK) {
         s = cu_open_device(be, st);
@@ -536,8 +541,21 @@ static void cu_buffer_destroy(struct geist_backend *be, struct geist_buffer *buf
     return GEIST_OK;
 }
 
-/* Host-visible buffers are written in place: no kernel is in flight when a
- * call returns (each launch syncs). */
+/* Buffers with a device address go through the driver, in stream order
+ * after the launches in flight; host-only memory is copied by the CPU. */
+/* Wait for the launches in flight before the CPU touches memory a kernel
+ * may use. Launches go out on the legacy stream without waiting (#625
+ * phase 3); the driver's cuMemcpy* calls are ordered after them, so only
+ * CPU loads and stores need this. A kernel's own error surfaces here. */
+[[nodiscard]] static enum geist_status cu_sync(struct cu_state *st) {
+    if (!st->pending) {
+        return GEIST_OK;
+    }
+    st->pending         = false;
+    enum geist_status s = cu_enter(st);
+    return s != GEIST_OK ? s : cu_call(st->backend, st, st->fn.CtxSynchronize(), "sync");
+}
+
 [[nodiscard]] static enum geist_status
 cu_buffer_upload(struct geist_buffer *buf, size_t n_bytes, const uint8_t src[static n_bytes]) {
     struct cu_state *st = buf->owner;
@@ -545,7 +563,7 @@ cu_buffer_upload(struct geist_buffer *buf, size_t n_bytes, const uint8_t src[sta
         geist_backend_set_error(st->backend, GEIST_E_INVALID_ARG, "cuda: upload past the buffer");
         return GEIST_E_INVALID_ARG;
     }
-    if (buf->host != nullptr) {
+    if (buf->dev == 0) { /* host-only memory no kernel reads */
         memcpy(buf->host, src, n_bytes);
         return GEIST_OK;
     }
@@ -564,7 +582,7 @@ cu_buffer_download(size_t n_bytes, uint8_t dst[static n_bytes], const struct gei
         geist_backend_set_error(st->backend, GEIST_E_INVALID_ARG, "cuda: download past the buffer");
         return GEIST_E_INVALID_ARG;
     }
-    if (buf->host != nullptr) {
+    if (buf->dev == 0) {
         memcpy(dst, buf->host, n_bytes);
         return GEIST_OK;
     }
@@ -590,9 +608,13 @@ cu_buffer_download(size_t n_bytes, uint8_t dst[static n_bytes], const struct gei
     if (n_bytes == 0) {
         return GEIST_OK;
     }
-    /* Host-visible bytes are copied by the CPU (no kernel is in flight),
-     * VRAM by the driver. */
-    if (dst->host != nullptr && src->host != nullptr) {
+    /* Anything with a device address is copied by the driver, in stream
+     * order (and without pulling managed pages to the host); host-only
+     * memory by the CPU after the launches in flight. */
+    if ((dst->dev == 0 || src->dev == 0) && cu_sync(st) != GEIST_OK) {
+        return GEIST_E_BACKEND;
+    }
+    if (dst->dev == 0 && src->dev == 0) {
         memmove((uint8_t *) dst->host + dst_offset,
                 (const uint8_t *) src->host + src_offset,
                 n_bytes);
@@ -602,7 +624,7 @@ cu_buffer_download(size_t n_bytes, uint8_t dst[static n_bytes], const struct gei
     if (s != GEIST_OK) {
         return s;
     }
-    if (src->host != nullptr) {
+    if (src->dev == 0) {
         return cu_call(st->backend,
                        st,
                        st->fn.MemcpyHtoD(dst->dev + dst_offset,
@@ -610,22 +632,24 @@ cu_buffer_download(size_t n_bytes, uint8_t dst[static n_bytes], const struct gei
                                          n_bytes),
                        "cuMemcpyHtoD");
     }
-    if (dst->host != nullptr) {
+    if (dst->dev == 0) {
         return cu_call(st->backend,
                        st,
                        st->fn.MemcpyDtoH(
                                (uint8_t *) dst->host + dst_offset, src->dev + src_offset, n_bytes),
                        "cuMemcpyDtoH");
     }
-    return cu_call(st->backend,
-                   st,
-                   st->fn.MemcpyDtoD(dst->dev + dst_offset, src->dev + src_offset, n_bytes),
-                   "cuMemcpyDtoD");
+    st->pending = !st->sync_each;
+    return cu_call(
+            st->backend,
+            st,
+            st->fn.MemcpyDtoDAsync(dst->dev + dst_offset, src->dev + src_offset, n_bytes, nullptr),
+            "cuMemcpyDtoDAsync");
 }
 
 /* VRAM has no host address (vtbl contract: nullptr, the caller falls back). */
 static void *cu_buffer_map(struct geist_buffer *buf) {
-    return buf->host;
+    return buf->host == nullptr || cu_sync(buf->owner) != GEIST_OK ? nullptr : buf->host;
 }
 
 static void cu_buffer_unmap(struct geist_buffer *buf) {
@@ -634,17 +658,20 @@ static void cu_buffer_unmap(struct geist_buffer *buf) {
 
 /* ---- Launches ----------------------------------------------------------- */
 
-constexpr unsigned int CU_ROW_BLOCK  = 256; /* rmsnorm: threads per row */
-constexpr unsigned int CU_ATTN_BLOCK = 128; /* attention: threads per (row, head) */
-constexpr size_t       CU_ATTN_DPT   = 4;   /* ops.cu ATTN_DPT */
-constexpr unsigned int CU_LIN_WARPS  = 4;   /* linear.cu LIN_WARPS */
-constexpr unsigned int CU_LIN_ROWS   = 8;   /* linear.cu LIN_ROWS */
-constexpr size_t       CU_GEMM_TILE  = 64;  /* linear.cu GM = GN */
-constexpr unsigned int CU_GQ_WARPS   = 2;   /* linear.cu GQ_WARPS */
-constexpr size_t       CU_GEMM2_M    = 128; /* linear.cu G2M */
-constexpr size_t       CU_GEMM2_N    = 64;  /* linear.cu G2N */
-constexpr unsigned int CU_GRID_MAX_X = 0x7fffffffu;
-constexpr unsigned int CU_GRID_MAX_Y = 0xffffu;
+constexpr unsigned int CU_ROW_BLOCK       = 256; /* rmsnorm: threads per row */
+constexpr unsigned int CU_ATTN_BLOCK      = 128; /* attention: threads per (row, head) */
+constexpr size_t       CU_ATTN_DPT        = 4;   /* ops.cu ATTN_DPT */
+constexpr size_t       CU_ATTN_CHUNK      = 64;  /* split attention: keys per block, at least */
+constexpr size_t       CU_ATTN_SPLIT_MAX  = 64;  /* split attention: blocks per (row, head) */
+constexpr size_t       CU_ATTN_SPLIT_ROWS = 136; /* split below this many (row, head) blocks */
+constexpr unsigned int CU_LIN_WARPS       = 4;   /* linear.cu LIN_WARPS */
+constexpr unsigned int CU_LIN_ROWS        = 8;   /* linear.cu LIN_ROWS */
+constexpr size_t       CU_GEMM_TILE       = 64;  /* linear.cu GM = GN */
+constexpr unsigned int CU_GQ_WARPS        = 2;   /* linear.cu GQ_WARPS */
+constexpr size_t       CU_GEMM2_M         = 128; /* linear.cu G2M */
+constexpr size_t       CU_GEMM2_N         = 64;  /* linear.cu G2N */
+constexpr unsigned int CU_GRID_MAX_X      = 0x7fffffffu;
+constexpr unsigned int CU_GRID_MAX_Y      = 0xffffu;
 
 /* Launch fn on a gx x gy grid of bx threads and wait for it.
  * ponytail: a sync per launch (see the file comment). */
@@ -677,9 +704,10 @@ constexpr unsigned int CU_GRID_MAX_Y = 0xffffu;
                                         nullptr),
                     what);
     }
-    if (s == GEIST_OK) {
+    if (s == GEIST_OK && st->sync_each) {
         s = cu_call(st->backend, st, st->fn.CtxSynchronize(), what);
     }
+    st->pending = s == GEIST_OK && !st->sync_each;
     return s;
 }
 
@@ -874,6 +902,8 @@ cu_gelu_tanh(struct geist_backend *be, const struct geist_tensor *x, struct geis
     return cu_launch_1d(st, st->k_rope_f32, seq * heads * (n_rot / 2), params, "rope_apply");
 }
 
+[[nodiscard]] static enum geist_status cu_q8_reserve(struct cu_state *st, size_t bytes);
+
 /* q [n_q, hq, d], k and v [n_kv, hkv, d] (F32, or both F16), out like q. */
 [[nodiscard]] static enum geist_status cu_attention(struct geist_backend      *be,
                                                     const struct geist_tensor *q,
@@ -907,11 +937,39 @@ cu_gelu_tanh(struct geist_backend *be, const struct geist_tensor *x, struct geis
                                 (size_t) CU_ATTN_BLOCK * CU_ATTN_DPT);
         return GEIST_E_UNSUPPORTED;
     }
-    unsigned long long a[]    = {n_kv, q_offset, hq, hkv, d, sliding_window};
-    int                is_f16 = f16 ? 1 : 0;
-    void *params[]      = {&pq, &pk, &pv, &po, &a[0], &a[1], &a[2], &a[3], &a[4], &a[5], &is_f16};
-    struct cu_state *st = be->state;
-    return cu_launch(st, st->k_attention, n_q * hq, 1, CU_ATTN_BLOCK, params, "attention");
+    /* Few (row, head) blocks over many keys -- decode -- split the keys
+     * (CU_ATTN_CHUNK or more per block) so the SMs fill. */
+    struct cu_state *st      = be->state;
+    size_t           n_split = 1, chunk = 0;
+    if (n_q * hq < CU_ATTN_SPLIT_ROWS && n_kv >= 2 * CU_ATTN_CHUNK) {
+        n_split = (n_kv + CU_ATTN_CHUNK - 1) / CU_ATTN_CHUNK;
+        n_split = n_split < CU_ATTN_SPLIT_MAX ? n_split : CU_ATTN_SPLIT_MAX;
+        chunk   = (n_kv + n_split - 1) / n_split;
+    }
+    CUdeviceptr part = 0;
+    if (n_split > 1) {
+        size_t            bytes = 0;
+        enum geist_status s     = GEIST_E_OOM;
+        if (!ckd_mul(&bytes, n_q * hq * n_split, (d + 2) * sizeof(float))) {
+            s = cu_q8_reserve(st, bytes);
+        }
+        if (s != GEIST_OK) {
+            return s;
+        }
+        part = st->q8;
+    }
+    unsigned long long a[]      = {n_kv, q_offset, hq, hkv, d, sliding_window, chunk};
+    int                is_f16   = f16 ? 1 : 0;
+    void              *params[] = {
+            &pq, &pk, &pv, &po, &a[0], &a[1], &a[2], &a[3], &a[4], &a[5], &is_f16, &part, &a[6]};
+    enum geist_status s =
+            cu_launch(st, st->k_attention, n_q * hq, n_split, CU_ATTN_BLOCK, params, "attention");
+    if (s != GEIST_OK || n_split == 1) {
+        return s;
+    }
+    unsigned long long ca[] = {n_split, d};
+    void              *cp[] = {&part, &po, &ca[0], &ca[1]};
+    return cu_launch(st, st->k_attn_combine, n_q * hq, 1, CU_ATTN_BLOCK, cp, "attention_combine");
 }
 
 /* ---- Weights ------------------------------------------------------------ */
@@ -981,7 +1039,9 @@ cu_wtype_of(uint16_t dtype, enum cu_wtype *type, size_t *block_elems, size_t *bl
     return nullptr;
 }
 
-/* int8 scratch of at least `bytes` for the decode GEMV's activations. */
+/* Device scratch of at least `bytes`, live from one launch to the next
+ * (all launches share one stream): the decode GEMV's int8 activations,
+ * the prefill GEMM's f16 x, split attention's partials. */
 [[nodiscard]] static enum geist_status cu_q8_reserve(struct cu_state *st, size_t bytes) {
     if (st->q8_bytes >= bytes) {
         return GEIST_OK;
@@ -1172,6 +1232,9 @@ static void cu_w_mN(size_t                     m,
     if (cw != nullptr && !ckd_mul(&xb, m, n_in * sizeof(float)) &&
         !ckd_mul(&yb, m, n_out * sizeof(float)) && !ckd_add(&total, xb, yb)) {
         s = cu_enter(st);
+        if (s == GEIST_OK) {
+            s = cu_sync(st); /* x and y are CPU pointers, maybe into managed memory */
+        }
         if (s == GEIST_OK) {
             s = cu_stage_reserve(st, total);
         }

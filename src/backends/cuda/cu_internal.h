@@ -63,7 +63,7 @@ struct cu_fns {
     CUresult (*MemAllocManaged)(CUdeviceptr *dptr, size_t bytes, unsigned int flags);
     CUresult (*MemcpyHtoD)(CUdeviceptr dst, const void *src, size_t n);
     CUresult (*MemcpyDtoH)(void *dst, CUdeviceptr src, size_t n);
-    CUresult (*MemcpyDtoD)(CUdeviceptr dst, CUdeviceptr src, size_t n);
+    CUresult (*MemcpyDtoDAsync)(CUdeviceptr dst, CUdeviceptr src, size_t n, CUstream stream);
     CUresult (*MemGetInfo)(size_t *free_bytes, size_t *total_bytes);
     CUresult (*ModuleLoadData)(CUmodule *mod, const void *image);
     CUresult (*ModuleGetFunction)(CUfunction *fn, CUmodule mod, const char *name);
@@ -101,7 +101,7 @@ struct cu_fns {
     X(MemAllocManaged, "cuMemAllocManaged")                    \
     X(MemcpyHtoD, "cuMemcpyHtoD_v2")                           \
     X(MemcpyDtoH, "cuMemcpyDtoH_v2")                           \
-    X(MemcpyDtoD, "cuMemcpyDtoD_v2")                           \
+    X(MemcpyDtoDAsync, "cuMemcpyDtoDAsync_v2")                 \
     X(MemGetInfo, "cuMemGetInfo_v2")                           \
     X(ModuleLoadData, "cuModuleLoadData")                      \
     X(ModuleGetFunction, "cuModuleGetFunction")                \
@@ -152,12 +152,14 @@ struct cu_state {
     CUcontext             ctx; /* the device's primary context, retained */
     bool                  ctx_retained;
     bool                  scratch_device; /* GEIST_CUDA_SCRATCH_DEVICE, default on */
+    bool                  sync_each;      /* GEIST_CUDA_SYNC: wait after every launch (debug) */
+    bool                  pending;        /* launches since the last wait */
     bool                  managed; /* GEIST_CUDA_MANAGED: host-visible = unified, default on */
     CUmodule              ew_mod;  /* kernels/ew.cu */
     CUmodule              ops_mod; /* kernels/ops.cu */
     CUmodule              lin_mod; /* kernels/linear.cu */
     CUfunction k_add_f32, k_mul_f32, k_scale_f32, k_add_bias_f32, k_silu_f32, k_gelu_tanh_f32,
-            k_rmsnorm_f32, k_rope_f32, k_attention, k_argmax_f32;
+            k_rmsnorm_f32, k_rope_f32, k_attention, k_argmax_f32, k_attn_combine;
     CUfunction        k_linear[CU_W_COUNT];
     CUfunction        k_gemm[CU_W_COUNT];
     CUfunction        k_gemvq[CU_W_COUNT];  /* int8 decode GEMV; 0 for F32/F16 */

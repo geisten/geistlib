@@ -436,12 +436,14 @@ static void test_prims(void) {
     }
 
     /* attention: GQA 8/2, 700 keys (two score blocks), decode and prefill
-     * rows, with and without a window */
+     * rows, with and without a window; the first three split the keys
+     * (few row-heads), q20 does not */
     const struct attn_arg aa[] = {
             {.n_q = 1, .n_kv = 700, .hq = 8, .hkv = 2, .d = 128, .q_offset = 699, .window = 0},
             {.n_q = 4, .n_kv = 700, .hq = 8, .hkv = 2, .d = 128, .q_offset = 696, .window = 0},
             {.n_q = 3, .n_kv = 700, .hq = 8, .hkv = 2, .d = 128, .q_offset = 697, .window = 100},
             {.n_q = 2, .n_kv = 40, .hq = 4, .hkv = 4, .d = 256, .q_offset = 10, .window = 0},
+            {.n_q = 20, .n_kv = 700, .hq = 8, .hkv = 2, .d = 128, .q_offset = 680, .window = 0},
     };
     for (size_t i = 0; i < sizeof aa / sizeof aa[0]; i++) {
         const struct attn_arg *a  = &aa[i];
