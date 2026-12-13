@@ -556,7 +556,7 @@ static void dequant_row(enum geist_dtype dtype, size_t n_in, const uint8_t *row,
 static void test_linear(enum geist_dtype dtype, const char *name) {
     const struct geist_backend_vtbl  *v     = g_be->desc->vtbl;
     const struct geist_backend_fused *fused = g_be->desc->fused;
-    const size_t                      n_in = 512, n_out = 77, m = 11;
+    const size_t                      n_in = 512, n_out = 77, m = 200;
     size_t                            bytes = 0;
     uint8_t                          *wb    = weight_bytes(dtype, n_in, n_out, &bytes);
     float                            *x     = geist_test_fill(m * n_in, 0.19f, 0.6f, 1.0f, 0.05f);
@@ -587,11 +587,11 @@ static void test_linear(enum geist_dtype dtype, const char *name) {
      * the quantized types at m <= 8 quantize x to int8 (one scale per 32,
      * as cpu_x86 does per 256); m > 8 runs the f16 tensor-core GEMM. */
     const bool quant = dtype != GEIST_DTYPE_F32 && dtype != GEIST_DTYPE_F16;
-    for (size_t pass = 0; pass < 4; pass++) {
-        const size_t mm  = pass == 0 ? 1 : pass == 1 ? 4 : m;
+    for (size_t pass = 0; pass < 5; pass++) {
+        const size_t mm  = pass == 0 ? 1 : pass == 1 ? 4 : pass == 2 ? 11 : m;
         const double tol = mm > 8 ? 5e-4 : quant ? 2e-3 : 1e-5;
         bool         ok  = true;
-        if (pass < 3) { /* fused->linear_t on device views */
+        if (pass < 4) { /* fused->linear_t on device views */
             struct geist_tensor tx = geist_test_tensor_f32(bx, 2, (int64_t) mm, (int64_t) n_in, 0);
             struct geist_tensor ty = geist_test_tensor_f32(by, 2, (int64_t) mm, (int64_t) n_out, 0);
             ok = fused->linear_t(g_be, &tx, &w, &tx, mm, &ty) == GEIST_OK &&
@@ -607,7 +607,7 @@ static void test_linear(enum geist_dtype dtype, const char *name) {
         printf("  linear %-5s m=%-2zu %-10s err %.2e\n",
                name,
                mm,
-               pass < 3 ? "linear_t" : "staged",
+               pass < 4 ? "linear_t" : "staged",
                e);
         check(ok && e <= tol, name);
     }

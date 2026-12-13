@@ -179,21 +179,30 @@ static void cu_destroy_state(struct geist_backend *be, struct cu_state *st) {
             {&st->k_argmax_f32, st->ops_mod, "geist_argmax_f32"},
             {&st->k_linear[CU_W_F32], st->lin_mod, "geist_linear_f32"},
             {&st->k_gemm[CU_W_F32], st->lin_mod, "geist_gemm_f32"},
+            {&st->k_gemm2[CU_W_F32], st->lin_mod, "geist_gemm2_f32"},
             {&st->k_linear[CU_W_F16], st->lin_mod, "geist_linear_f16"},
             {&st->k_gemm[CU_W_F16], st->lin_mod, "geist_gemm_f16"},
+            {&st->k_gemm2[CU_W_F16], st->lin_mod, "geist_gemm2_f16"},
             {&st->k_linear[CU_W_Q8_0], st->lin_mod, "geist_linear_q8_0"},
             {&st->k_gemm[CU_W_Q8_0], st->lin_mod, "geist_gemm_q8_0"},
+            {&st->k_gemm2[CU_W_Q8_0], st->lin_mod, "geist_gemm2_q8_0"},
             {&st->k_linear[CU_W_Q4_0], st->lin_mod, "geist_linear_q4_0"},
             {&st->k_gemm[CU_W_Q4_0], st->lin_mod, "geist_gemm_q4_0"},
+            {&st->k_gemm2[CU_W_Q4_0], st->lin_mod, "geist_gemm2_q4_0"},
             {&st->k_linear[CU_W_Q5_0], st->lin_mod, "geist_linear_q5_0"},
             {&st->k_gemm[CU_W_Q5_0], st->lin_mod, "geist_gemm_q5_0"},
+            {&st->k_gemm2[CU_W_Q5_0], st->lin_mod, "geist_gemm2_q5_0"},
             {&st->k_linear[CU_W_Q4_K], st->lin_mod, "geist_linear_q4_K"},
             {&st->k_gemm[CU_W_Q4_K], st->lin_mod, "geist_gemm_q4_K"},
+            {&st->k_gemm2[CU_W_Q4_K], st->lin_mod, "geist_gemm2_q4_K"},
             {&st->k_linear[CU_W_Q5_K], st->lin_mod, "geist_linear_q5_K"},
             {&st->k_gemm[CU_W_Q5_K], st->lin_mod, "geist_gemm_q5_K"},
+            {&st->k_gemm2[CU_W_Q5_K], st->lin_mod, "geist_gemm2_q5_K"},
             {&st->k_linear[CU_W_Q6_K], st->lin_mod, "geist_linear_q6_K"},
             {&st->k_gemm[CU_W_Q6_K], st->lin_mod, "geist_gemm_q6_K"},
+            {&st->k_gemm2[CU_W_Q6_K], st->lin_mod, "geist_gemm2_q6_K"},
             {&st->k_quant_q8, st->lin_mod, "geist_quant_q8"},
+            {&st->k_x_f16, st->lin_mod, "geist_x_f16"},
             {&st->k_gemvq[CU_W_Q8_0], st->lin_mod, "geist_gemvq_q8_0"},
             {&st->k_gemvq1[CU_W_Q8_0], st->lin_mod, "geist_gemvq1_q8_0"},
             {&st->k_gemvq[CU_W_Q4_0], st->lin_mod, "geist_gemvq_q4_0"},
@@ -271,7 +280,8 @@ static void cu_destroy_state(struct geist_backend *be, struct cu_state *st) {
      * memory (as GEIST_VK_SCRATCH_DEVICE=0): slower, every host fallback
      * still maps it. */
     *st = (struct cu_state) {.backend        = be,
-                             .scratch_device = geist_env_flag("GEIST_CUDA_SCRATCH_DEVICE", true)};
+                             .scratch_device = geist_env_flag("GEIST_CUDA_SCRATCH_DEVICE", true),
+                             .managed        = geist_env_flag("GEIST_CUDA_MANAGED", true)};
     enum geist_status s = cu_load(be, st);
     if (s == GEIST_OK) {
         s = cu_open_device(be, st);
@@ -381,6 +391,13 @@ static void cu_pinned_remove(struct cu_state *st, const void *host) {
     const bool device   = !host_req && (((memory_flags & GEIST_MEMORY_DEVICE) != 0 &&
                                          (role != GEIST_BUFFER_SCRATCH || st->scratch_device)) ||
                                         role == GEIST_BUFFER_KV_CACHE);
+    if (!device && bytes >= (1u << 20) && geist_env_flag("GEIST_VERBOSE", false)) {
+        fprintf(stderr,
+                "geist: cuda: %zu MB host-visible (role %d, flags 0x%x)\n",
+                bytes >> 20,
+                (int) role,
+                memory_flags);
+    }
     struct geist_buffer *buf = geist_backend_alloc(be, sizeof(*buf), alignof(struct geist_buffer));
     if (buf == nullptr) {
         geist_backend_set_error(be, GEIST_E_OOM, "cuda: buffer handle alloc failed");
@@ -394,6 +411,22 @@ static void cu_pinned_remove(struct cu_state *st, const void *host) {
     enum geist_status s = cu_enter(st);
     if (s == GEIST_OK && device) {
         s = cu_call(be, st, st->fn.MemAlloc(&buf->dev, bytes), "cuMemAlloc");
+    } else if (s == GEIST_OK && st->managed) {
+        /* Host-visible = unified memory: the arch's mapped buffers (the
+         * hidden state h_a/h_b, logits, the small-weight arena) migrate to
+         * VRAM while kernels use them instead of crossing PCIe on every
+         * access, as pinned memory does (add/rmsnorm on h ran at ~13 GB/s).
+         * Host access is coherent because every launch synchronizes.
+         * ponytail: no prefetch hints; add cuMemPrefetchAsync with streams. */
+        buf->kind = CU_BUF_MANAGED;
+        s = cu_call(be, st, st->fn.MemAllocManaged(&buf->dev, bytes, 1u), "cuMemAllocManaged");
+        if (s == GEIST_OK) {
+            buf->host = (void *) (uintptr_t) buf->dev;
+            s         = cu_pinned_add(be, st, buf);
+            if (s != GEIST_OK) {
+                (void) st->fn.MemFree(buf->dev);
+            }
+        }
     } else if (s == GEIST_OK) {
         s = cu_call(be,
                     st,
@@ -433,6 +466,10 @@ static void cu_buffer_destroy(struct geist_backend *be, struct geist_buffer *buf
         case CU_BUF_HOST:
             cu_pinned_remove(st, buf->host);
             (void) st->fn.MemFreeHost(buf->host);
+            break;
+        case CU_BUF_MANAGED:
+            cu_pinned_remove(st, buf->host);
+            (void) st->fn.MemFree(buf->dev);
             break;
         case CU_BUF_ALIAS:
             break; /* the caller owns the bytes */
@@ -604,6 +641,8 @@ constexpr unsigned int CU_LIN_WARPS  = 4;   /* linear.cu LIN_WARPS */
 constexpr unsigned int CU_LIN_ROWS   = 8;   /* linear.cu LIN_ROWS */
 constexpr size_t       CU_GEMM_TILE  = 64;  /* linear.cu GM = GN */
 constexpr unsigned int CU_GQ_WARPS   = 2;   /* linear.cu GQ_WARPS */
+constexpr size_t       CU_GEMM2_M    = 128; /* linear.cu G2M */
+constexpr size_t       CU_GEMM2_N    = 64;  /* linear.cu G2N */
 constexpr unsigned int CU_GRID_MAX_X = 0x7fffffffu;
 constexpr unsigned int CU_GRID_MAX_Y = 0xffffu;
 
@@ -1002,6 +1041,43 @@ cu_wtype_of(uint16_t dtype, enum cu_wtype *type, size_t *block_elems, size_t *bl
                      "gemvq");
 }
 
+/* Prefill y = x W^T: x to f16 once, then 128 x 64 tensor-core tiles. */
+[[nodiscard]] static enum geist_status cu_gemm2(struct cu_state        *st,
+                                                const struct cu_weight *cw,
+                                                size_t                  n_in,
+                                                size_t                  n_out,
+                                                size_t                  m,
+                                                size_t                  x_stride,
+                                                size_t                  y_stride,
+                                                CUdeviceptr             x,
+                                                CUdeviceptr             w,
+                                                CUdeviceptr             y) {
+    size_t            n = 0, hb = 0;
+    enum geist_status s = GEIST_E_OOM;
+    if (!ckd_mul(&n, m, n_in) && !ckd_mul(&hb, n, sizeof(uint16_t))) {
+        s = cu_q8_reserve(st, hb);
+    }
+    if (s != GEIST_OK) {
+        return s;
+    }
+    CUdeviceptr        xh   = st->q8;
+    unsigned long long ca[] = {n_in, m, x_stride};
+    void              *cp[] = {&x, &xh, &ca[0], &ca[1], &ca[2]};
+    s                       = cu_launch(st, st->k_x_f16, (n + 255) / 256, 1, 256, cp, "x_f16");
+    if (s != GEIST_OK) {
+        return s;
+    }
+    unsigned long long a[] = {n_in, n_out, m, cw->row_bytes, y_stride};
+    void              *p[] = {&xh, &w, &y, &a[0], &a[1], &a[2], &a[3], &a[4]};
+    return cu_launch(st,
+                     st->k_gemm2[cw->type],
+                     (n_out + CU_GEMM2_N - 1) / CU_GEMM2_N,
+                     (m + CU_GEMM2_M - 1) / CU_GEMM2_M,
+                     256,
+                     p,
+                     "gemm2");
+}
+
 /* y = x W^T for m rows on device addresses. */
 [[nodiscard]] static enum geist_status cu_linear_dev(struct cu_state        *st,
                                                      const struct cu_weight *cw,
@@ -1018,6 +1094,9 @@ cu_wtype_of(uint16_t dtype, enum cu_wtype *type, size_t *block_elems, size_t *bl
     if (m <= CU_LIN_ROWS && st->k_gemvq[cw->type] != nullptr && n_in % 32 == 0 &&
         !geist_env_flag("GEIST_CUDA_F32_GEMV", false)) {
         return cu_gemvq(st, cw, n_in, n_out, m, x_stride, y_stride, x, w, y);
+    }
+    if (m > CU_LIN_ROWS && n_in % 8 == 0 && !geist_env_flag("GEIST_CUDA_GEMM_V1", false)) {
+        return cu_gemm2(st, cw, n_in, n_out, m, x_stride, y_stride, x, w, y);
     }
     if (m > CU_LIN_ROWS) {
         return cu_launch(st,

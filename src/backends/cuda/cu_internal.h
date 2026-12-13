@@ -60,6 +60,7 @@ struct cu_fns {
     CUresult (*MemHostAlloc)(void **pp, size_t bytes, unsigned int flags);
     CUresult (*MemHostGetDevicePointer)(CUdeviceptr *dptr, void *p, unsigned int flags);
     CUresult (*MemFreeHost)(void *p);
+    CUresult (*MemAllocManaged)(CUdeviceptr *dptr, size_t bytes, unsigned int flags);
     CUresult (*MemcpyHtoD)(CUdeviceptr dst, const void *src, size_t n);
     CUresult (*MemcpyDtoH)(void *dst, CUdeviceptr src, size_t n);
     CUresult (*MemcpyDtoD)(CUdeviceptr dst, CUdeviceptr src, size_t n);
@@ -97,6 +98,7 @@ struct cu_fns {
     X(MemHostAlloc, "cuMemHostAlloc")                          \
     X(MemHostGetDevicePointer, "cuMemHostGetDevicePointer_v2") \
     X(MemFreeHost, "cuMemFreeHost")                            \
+    X(MemAllocManaged, "cuMemAllocManaged")                    \
     X(MemcpyHtoD, "cuMemcpyHtoD_v2")                           \
     X(MemcpyDtoH, "cuMemcpyDtoH_v2")                           \
     X(MemcpyDtoD, "cuMemcpyDtoD_v2")                           \
@@ -150,9 +152,10 @@ struct cu_state {
     CUcontext             ctx; /* the device's primary context, retained */
     bool                  ctx_retained;
     bool                  scratch_device; /* GEIST_CUDA_SCRATCH_DEVICE, default on */
-    CUmodule              ew_mod;         /* kernels/ew.cu */
-    CUmodule              ops_mod;        /* kernels/ops.cu */
-    CUmodule              lin_mod;        /* kernels/linear.cu */
+    bool                  managed; /* GEIST_CUDA_MANAGED: host-visible = unified, default on */
+    CUmodule              ew_mod;  /* kernels/ew.cu */
+    CUmodule              ops_mod; /* kernels/ops.cu */
+    CUmodule              lin_mod; /* kernels/linear.cu */
     CUfunction k_add_f32, k_mul_f32, k_scale_f32, k_add_bias_f32, k_silu_f32, k_gelu_tanh_f32,
             k_rmsnorm_f32, k_rope_f32, k_attention, k_argmax_f32;
     CUfunction        k_linear[CU_W_COUNT];
@@ -160,6 +163,8 @@ struct cu_state {
     CUfunction        k_gemvq[CU_W_COUNT];  /* int8 decode GEMV; 0 for F32/F16 */
     CUfunction        k_gemvq1[CU_W_COUNT]; /* the same for m == 1, GQ_WARPS warps a row */
     CUfunction        k_quant_q8;
+    CUfunction        k_gemm2[CU_W_COUNT]; /* prefill v2 on f16 x */
+    CUfunction        k_x_f16;
     struct cu_pinned *pinned;
     size_t            n_pinned, cap_pinned;
     struct cu_weight *weights;
@@ -177,9 +182,10 @@ struct cu_state {
 
 /* Where a buffer's bytes live. */
 enum cu_buf_kind : uint32_t {
-    CU_BUF_DEVICE, /* VRAM (cuMemAlloc): dev only, no host mapping */
-    CU_BUF_HOST,   /* pinned host memory mapped into the device (cuMemHostAlloc) */
-    CU_BUF_ALIAS,  /* external host memory (buffer_create_aliased): host only */
+    CU_BUF_DEVICE,  /* VRAM (cuMemAlloc): dev only, no host mapping */
+    CU_BUF_HOST,    /* pinned host memory mapped into the device (cuMemHostAlloc) */
+    CU_BUF_MANAGED, /* unified memory: one address, pages migrate (cuMemAllocManaged) */
+    CU_BUF_ALIAS,   /* external host memory (buffer_create_aliased): host only */
 };
 static_assert(sizeof(enum cu_buf_kind) == sizeof(uint32_t));
 

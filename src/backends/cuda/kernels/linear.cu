@@ -581,6 +581,89 @@ __device__ void gemm_body(const float *x, const u8 *w, float *y, u64 n_in, u64 n
     }
 }
 
+/* ---- prefill GEMM v2 --------------------------------------------------
+ * x converted to f16 once per call (geist_x_f16); a block computes 128 rows
+ * x 64 outputs on 8 warps (4 x 2, each 32 x 32), k = 64 per step. The
+ * weight tile is dequantized with deq8 (4 threads per 32-element chunk, so
+ * neighbouring threads read neighbouring bytes), x arrives as 16-byte
+ * vectors. Needs n_in % 8 == 0. */
+#define G2M 128
+#define G2N 64
+#define G2K 64
+#define G2P 8
+
+extern "C" __global__ void geist_x_f16(const float *__restrict__ x, __half *__restrict__ xh,
+                                       u64 n_in, u64 m, u64 x_stride) {
+    const u64 i = (u64) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n_in * m)
+        xh[i] = __float2half(x[(i / n_in) * x_stride + i % n_in]);
+}
+
+template <int T>
+__device__ void gemm2_body(const __half *__restrict__ xh, const u8 *__restrict__ w,
+                           float *__restrict__ y, u64 n_in, u64 n_out, u64 m, u64 row_bytes,
+                           u64 y_stride) {
+    using namespace nvcuda;
+    __shared__ __align__(16) __half xs[G2M][G2K + G2P];
+    __shared__ __align__(16) __half ws[G2N][G2K + G2P];
+    __shared__ __align__(16) float  stage[8][16][16 + 4];
+    const unsigned t = threadIdx.x, warp = t >> 5, lane = t & 31u;
+    const u64      r0 = (u64) blockIdx.y * G2M, o0 = (u64) blockIdx.x * G2N;
+    const unsigned wr = (warp / 2u) * 32u, wo = (warp % 2u) * 32u;
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[2][2];
+    for (int i = 0; i < 2; i++)
+        for (int j = 0; j < 2; j++)
+            wmma::fill_fragment(acc[i][j], 0.0f);
+    for (u64 k0 = 0; k0 < n_in; k0 += G2K) {
+        /* x: 128 rows x 64 halves = 1024 vectors of 8; 4 per thread. */
+        for (unsigned v = t; v < G2M * (G2K / 8u); v += 256u) {
+            const unsigned ri = v / (G2K / 8u), kk = 8u * (v % (G2K / 8u));
+            uint4          val = make_uint4(0u, 0u, 0u, 0u);
+            if (r0 + ri < m && k0 + kk < n_in)
+                val = *(const uint4 *) (xh + (r0 + ri) * n_in + k0 + kk);
+            *(uint4 *) &xs[ri][kk] = val;
+        }
+        /* w: 64 outputs x 2 chunks x 4 parts = 512 deq8; 2 per thread. */
+        for (unsigned v = t; v < G2N * 8u; v += 256u) {
+            const unsigned oi = v / 8u, part = v % 8u, ch = part / 4u, e0 = 8u * (part % 4u);
+            const u64      c  = k0 / 32u + ch;
+            float          f[8];
+            if (o0 + oi < n_out && 32u * c < n_in)
+                deq8<T>(w + (o0 + oi) * row_bytes, (unsigned) c, e0, (unsigned) n_in, f);
+            else
+                for (int i = 0; i < 8; i++)
+                    f[i] = 0.0f;
+            __half2 *dst = (__half2 *) &ws[oi][32u * ch + e0];
+            for (int i = 0; i < 4; i++)
+                dst[i] = __floats2half2_rn(f[2 * i], f[2 * i + 1]);
+        }
+        __syncthreads();
+        for (unsigned kk = 0; kk < G2K; kk += 16u) {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa[2];
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb[2];
+            for (int i = 0; i < 2; i++)
+                wmma::load_matrix_sync(fa[i], &xs[wr + 16u * i][kk], G2K + G2P);
+            for (int j = 0; j < 2; j++)
+                wmma::load_matrix_sync(fb[j], &ws[wo + 16u * j][kk], G2K + G2P);
+            for (int i = 0; i < 2; i++)
+                for (int j = 0; j < 2; j++)
+                    wmma::mma_sync(acc[i][j], fa[i], fb[j], acc[i][j]);
+        }
+        __syncthreads();
+    }
+    for (int i = 0; i < 2; i++)
+        for (int j = 0; j < 2; j++) {
+            wmma::store_matrix_sync(&stage[warp][0][0], acc[i][j], 16 + 4, wmma::mem_row_major);
+            __syncwarp();
+            for (unsigned e = lane; e < 256u; e += 32u) {
+                const u64 r = r0 + wr + 16u * i + e / 16u, o = o0 + wo + 16u * j + e % 16u;
+                if (r < m && o < n_out)
+                    y[r * y_stride + o] = stage[warp][e / 16u][e % 16u];
+            }
+            __syncwarp();
+        }
+}
+
 #define LINEAR_KERNEL(name, T)                                                                \
     extern "C" __global__ void geist_linear_##name(const float *x, const u8 *w, float *y,     \
                                                    u64 n_in, u64 n_out, u64 m, u64 row_bytes, \
@@ -591,6 +674,11 @@ __device__ void gemm_body(const float *x, const u8 *w, float *y, u64 n_in, u64 n
             geist_gemm_##name(const float *x, const u8 *w, float *y, u64 n_in, u64 n_out,     \
                               u64 m, u64 row_bytes, u64 x_stride, u64 y_stride) {             \
         gemm_body<T>(x, w, y, n_in, n_out, m, row_bytes, x_stride, y_stride);                 \
+    }                                                                                         \
+    extern "C" __global__ void __launch_bounds__(256)                                         \
+            geist_gemm2_##name(const __half *xh, const u8 *w, float *y, u64 n_in, u64 n_out,  \
+                               u64 m, u64 row_bytes, u64 y_stride) {                          \
+        gemm2_body<T>(xh, w, y, n_in, n_out, m, row_bytes, y_stride);                         \
     }
 
 LINEAR_KERNEL(f32, W_F32)
