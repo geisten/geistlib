@@ -8,7 +8,7 @@ on every host. It needs no compiler and no build, and gives the same output
 on macOS and Linux.
 
 Scope: the tracked .c, .h and .m files under src/ and include/, except the
-generated SPIR-V and Metal shader headers (*_spv.h, metal_shaders.h).
+generated SPIR-V, PTX and Metal shader headers (*_spv.h, *_ptx.h, metal_shaders.h).
 
     write   raise the ceilings the tree exceeds, leave the others
     lower   set every ceiling to the tree's total (after a cleanup lands,
@@ -43,7 +43,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "benchmark" / "c23_metrics.json"
-GENERATED = ("_spv.h", "metal_shaders.h")
+GENERATED = ("_spv.h", "_ptx.h", "metal_shaders.h")
 
 # The gaps of #333, in its order; the committed file holds these.
 GAPS = {
@@ -310,7 +310,7 @@ def measure() -> tuple[dict, dict]:
 def committed(totals: dict, per_file: dict) -> dict:
     return {
         "generated_by": "tools/c23_metrics.py write",
-        "scope": "src/ and include/: tracked .c .h .m, without *_spv.h and metal_shaders.h",
+        "scope": "src/ and include/: tracked .c .h .m, without *_spv.h, *_ptx.h and metal_shaders.h",
         "ceiling": {k: {"what": GAPS[k], "max": totals[k]} for k in GAPS},
     }
 

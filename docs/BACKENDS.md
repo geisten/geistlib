@@ -4,7 +4,7 @@ Backends are compiled in with `BACKENDS="..."` at build time (run `make clean`
 when you change the list). `geist_backend_create("auto")` picks `metal` on
 Apple Silicon when it is compiled in and finds a GPU; otherwise, and on every
 other platform, the first compiled CPU backend in preference order —
-`cpu_neon`, `cpu_x86`, `cpu_scalar`. Vulkan is selected only by name.
+`cpu_neon`, `cpu_x86`, `cpu_scalar`. Vulkan and CUDA are selected only by name.
 `GEIST_BACKEND=<name>` replaces `"auto"` with that name. A model that Metal
 picked by `"auto"` cannot run (a weight format it has no kernel for, or a GPU
 memory-budget refusal) loads on the CPU backend instead; see
@@ -405,6 +405,45 @@ limit fails the load.
 | `GEIST_VK_DECKNET_ONLY=1` | a Vulkan backend for decknet streams alone (#533, `DECKNET=1`, [decknet](DECKNET.md#vulkan-and-the-raspberry-pi-5)): the subgroup requirement is not checked and no model pipeline is built, so it comes up on a device the model shaders do not compile on (Mesa V3DV on the Raspberry Pi 5, #92); every weight is refused, so no model loads on it |
 | `GEIST_VK_DECKNET_MEMORY=host\|device` | where a decknet stream's buffers on Vulkan live (#533, `DECKNET=1`, [decknet](DECKNET.md#vulkan-on-a-desktop-gpu)): `host` is mapped host memory the device works on in place, `device` is device-local memory with staging buffers for the frame and for what the CPU reads. Unset: `host` on an integrated GPU or a software device, `device` on a discrete one |
 | `GEIST_KV_INT8=0 GEIST_KV_F16=0` | FP32 KV cache, for comparing against `cpu_scalar` (CPU defaults to INT8, Vulkan to F16) |
+
+## CUDA (NVIDIA GPU, dense decode)
+
+Status: dense models decode on the GPU (#625 phase 2). Every required
+primitive plus `scale_f32` and `add_bias` runs there; `resolve_weight`
+copies F32, F16, Q8_0, Q4_0, Q5_0, Q4_K, Q5_K and Q6_K matrices to VRAM and
+`fused->linear_t` runs them in place (one warp per output row, dequantized
+as read, f32 accumulation); `argmax_f32` picks the greedy token on the
+device. Any other weight dtype refuses the load, naming the tensor. Not
+yet: fused FFN / attention ops, F16 KV (the KV cache is FP32), the MoE
+expert split, streams. Token embedding rows are gathered on the host.
+
+```sh
+make TARGET=linux BACKENDS="cuda cpu_x86 cpu_scalar" bin
+bin/linux/release/tests/test_backend_cuda_unit   # SKIPs (77) without a device
+GEIST_BENCH_BACKEND=cuda bin/linux/release/tests/bench_perf_sweep --gguf model.gguf
+```
+
+- **Build:** no CUDA toolkit. `libcuda` is `dlopen`ed at create and the few
+  driver API declarations the backend calls live in
+  `src/backends/cuda/cu_internal.h`, so the backend compiles on every
+  target; without the NVIDIA driver `geist_backend_create("cuda")` returns
+  `GEIST_E_UNSUPPORTED`.
+- **Kernels:** CUDA C in `src/backends/cuda/kernels/*.cu`, compiled to PTX
+  (`compute_75`) by the pinned nvcc and committed as `*_ptx.h`;
+  `make cuda-kernels` regenerates them (`NVCC_VERSION` in
+  `mk/backend-cuda.mk`). The driver JIT-compiles the PTX for the card when
+  the module loads, so the headers run on Turing (RTX 20xx) and every later
+  GPU. A `*_ptx.h` that still holds its empty placeholder makes create
+  fail with "run `make cuda-kernels`".
+- **Runtime:** the NVIDIA driver only (`libcuda.so.1`).
+- **Buffers:** host-visible by default (pinned host memory mapped into the
+  device, so `buffer_map` works), VRAM for `GEIST_MEMORY_DEVICE` and
+  KV-cache buffers, as on Vulkan. The scratch pool is VRAM where the arch
+  allows it (#488); `GEIST_CUDA_SCRATCH_DEVICE=0` keeps it host-visible.
+  An aliased buffer inside a pinned allocation (scratch slots, weight
+  arena tensors) gets its device address; one in the GGUF mapping is
+  host-only. Each kernel launch waits for the GPU before it returns;
+  streams and CUDA graphs are phase 3.
 
 ## Resident memory per backend
 

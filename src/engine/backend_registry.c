@@ -44,6 +44,9 @@ extern const struct geist_backend_descriptor geist_backend_metal;
 #if defined(GEIST_BACKEND_VULKAN) && GEIST_BACKEND_VULKAN
 extern const struct geist_backend_descriptor geist_backend_vulkan;
 #endif
+#if defined(GEIST_BACKEND_CUDA) && GEIST_BACKEND_CUDA
+extern const struct geist_backend_descriptor geist_backend_cuda;
+#endif
 
 const struct geist_backend_descriptor *const geist_backend_registry[] = {
 #if defined(GEIST_BACKEND_CPU_NEON) && GEIST_BACKEND_CPU_NEON
@@ -65,6 +68,10 @@ const struct geist_backend_descriptor *const geist_backend_registry[] = {
 #endif
 #if defined(GEIST_BACKEND_VULKAN) && GEIST_BACKEND_VULKAN
         &geist_backend_vulkan,
+#endif
+/* Opt-in like vulkan, and after it: a skeleton that runs no model yet. */
+#if defined(GEIST_BACKEND_CUDA) && GEIST_BACKEND_CUDA
+        &geist_backend_cuda,
 #endif
         nullptr,
 };

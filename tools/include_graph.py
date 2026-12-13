@@ -63,8 +63,8 @@ ROOT = Path(__file__).resolve().parent.parent
 OUT_DIR = ROOT / "build" / "include_graph"
 JSON_OUT = OUT_DIR / "include_graph.json"
 MD_OUT = OUT_DIR / "INCLUDE_GRAPH.md"
-GENERATED = ("_spv.h", "metal_shaders.h")  # data only, include nothing
-ALL_BACKENDS = ("cpu_neon", "cpu_scalar", "cpu_x86", "metal", "vulkan")
+GENERATED = ("_spv.h", "_ptx.h", "metal_shaders.h")  # data only, include nothing
+ALL_BACKENDS = ("cpu_neon", "cpu_scalar", "cpu_x86", "metal", "vulkan", "cuda")
 FAMILIES = ("bitnet", "deepseek2", "gemma3", "gemma4", "glm4moe", "gpt_oss", "granitemoe",
             "llama", "llama4", "olmoe", "phimoe", "qwen3", "qwen35", "qwen3moe")
 # What a header needs defined to be preprocessed on its own: internal

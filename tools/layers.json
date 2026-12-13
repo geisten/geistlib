@@ -27,6 +27,8 @@
    "what": "backend: Apple GPU"},
   {"name": "vulkan", "paths": ["src/backends/vulkan/"], "may_use": ["base", "public", "quant", "backend_common"],
    "what": "backend: Vulkan GPU"},
+  {"name": "cuda", "paths": ["src/backends/cuda/"], "may_use": ["base", "public", "quant", "backend_common"],
+   "what": "backend: NVIDIA GPU through the CUDA driver API (skeleton)"},
   {"name": "transformer", "paths": ["src/archs/transformer/"], "may_use": ["base", "public", "quant", "io", "formats", "sampling", "backend_common"],
    "what": "arch: the decoder stack, families, forward blocks, weight loading"},
   {"name": "audio_conformer", "paths": ["src/archs/audio_conformer/"], "may_use": ["base", "public", "quant", "io", "formats", "backend_common"],
@@ -43,10 +45,10 @@
  "composition": {
   "src/engine/arch_registry.c": ["transformer", "audio_conformer", "vision_siglip"],
   "src/engine/decknet.c": ["decknet", "metal", "vulkan"],
-  "src/engine/backend_registry.c": ["cpu_neon", "cpu_scalar", "cpu_x86", "cpu_xtensa", "metal", "vulkan"]
+  "src/engine/backend_registry.c": ["cpu_neon", "cpu_scalar", "cpu_x86", "cpu_xtensa", "metal", "vulkan", "cuda"]
  },
  "header_defines": ["GEIST_INTERNAL_ENGINE_LAYER", "GEIST_INTERNAL_ARCH_LAYER", "GEIST_INTERNAL_BACKEND_LAYER"],
- "generated_headers": ["_spv.h", "metal_shaders.h"],
+ "generated_headers": ["_spv.h", "_ptx.h", "metal_shaders.h"],
  "fragments": {
   "src/backends/cpu_neon/attention_kv.h": "a template: the including file defines NKV_INT4 first, so the loop body specializes per cache",
   "src/backends/cpu_x86/attention_driver.h": "a template: each including file defines ax_run_item, called by name rather than through a pointer"
