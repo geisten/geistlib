@@ -449,6 +449,7 @@ static void test_prims(void) {
             /* prefill: the tiled kernel (>= 16 rows, head_dim 64/128) */
             {.n_q = 64, .n_kv = 64, .hq = 8, .hkv = 2, .d = 64, .q_offset = 0, .window = 0},
             {.n_q = 70, .n_kv = 300, .hq = 4, .hkv = 4, .d = 128, .q_offset = 230, .window = 40},
+            {.n_q = 150, .n_kv = 150, .hq = 4, .hkv = 1, .d = 128, .q_offset = 0, .window = 0},
     };
     for (size_t i = 0; i < sizeof aa / sizeof aa[0]; i++) {
         const struct attn_arg *a  = &aa[i];

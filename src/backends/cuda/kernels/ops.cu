@@ -355,139 +355,175 @@ extern "C" __global__ void geist_attention_combine(const float *part, float *out
 }
 
 /* ---- Prefill attention: tiled (flash) ----------------------------------
- * #625: the per-(row, head) kernel reads all of K and V once per query row;
- * here a block of FA_Q = 32 query rows of one head shares each FA_K = 32
- * key tile through shared memory. f32 throughout, the same blocked online
- * softmax and exp floor as geist_attention (blocks of 32 keys instead of
- * 512). Warp w owns rows FA_RW w .. + FA_RW - 1 (8 warps: 4 left one
- * block a SM with 8 rows each); lane l scores key l of the tile and
- * owns head dims l, l + 32, ... of the output. d = 32 * DL, DL <= 4.
+ * #625: a block of FA_Q = 64 query rows of one head walks the key range in
+ * tiles of FA_K = 32 keys (K, then V, through shared memory); f32
+ * throughout, the same blocked online softmax and exp floor as
+ * geist_attention (blocks of 32 keys instead of 512). 256 threads as 16 x
+ * 16: thread (ty, tx) scores rows 4 ty .. + 3 against keys 2 tx, 2 tx + 1
+ * (32 FMA per six 16-byte shared loads) and accumulates those rows' output
+ * dims 4 tx .. + 3 (+ 64): the probabilities come from the half-warp of its
+ * rows by shuffle. Dynamic shared memory (64 + 32) x (D + 4) floats: 50 KB
+ * at D 128, past the 48 KB static limit (cu_attention opts in).
  * ponytail: f32 FMA, no tensor cores (f16 Q/K would move the scores); one
  * block per q head, GQA's shared K/V tiles come from L2. */
-#define FA_Q 32
+#define FA_Q 64
 #define FA_K 32
-#define FA_RW 4 /* rows per warp: 8 warps a block */
-#define FA_T (32 * FA_Q / FA_RW)
 
-template <int DL>
+template <int D>
+__device__ __forceinline__ float4 fa_ld4(const void *p, u64 at, int f16) {
+    if (f16) {
+        const uint2   u  = *(const uint2 *) ((const __half *) p + at);
+        const float2 lo = __half22float2(*(const __half2 *) &u.x);
+        const float2 hi = __half22float2(*(const __half2 *) &u.y);
+        return make_float4(lo.x, lo.y, hi.x, hi.y);
+    }
+    return *(const float4 *) ((const float *) p + at);
+}
+
+template <int D>
 __device__ void fa_body(const float *__restrict__ q, const void *__restrict__ k,
                         const void *__restrict__ v, float *__restrict__ out, u64 n_q, u64 n_kv,
                         u64 q_offset, u64 hq, u64 hkv, u64 window, int f16) {
-    constexpr unsigned D = 32u * DL;
-    __shared__ __align__(16) float qs[FA_Q][D];
-    __shared__ float               kv[FA_K][D + 1];
-    __shared__ float               ps[FA_Q][FA_K + 1];
-    const unsigned                 t = threadIdx.x, warp = t >> 5, lane = t & 31u;
-    const u64                      h = blockIdx.y, kvh = h / (hq / hkv), t0 = (u64) blockIdx.x * FA_Q;
-    for (unsigned i = t; i < FA_Q * D; i += blockDim.x) {
-        const unsigned r = i / D, dd = i % D;
-        qs[r][dd]        = t0 + r < n_q ? q[((t0 + r) * hq + h) * D + dd] : 0.0f;
+    constexpr unsigned P = D + 4, NG = D / 64; /* row pitch; float4 groups per thread */
+    extern __shared__ __align__(16) float fa_sm[];
+    float(*qs)[P]    = (float(*)[P]) fa_sm;            /* [FA_Q][P] */
+    float(*kv)[P]    = (float(*)[P]) (fa_sm + FA_Q * P); /* [FA_K][P] */
+    const unsigned t = threadIdx.x, ty = t >> 4, tx = t & 15u, lane = t & 31u;
+    const unsigned half = lane & 16u;
+    const u64      h = blockIdx.y, kvh = h / (hq / hkv), t0 = (u64) blockIdx.x * FA_Q;
+    for (unsigned i = t; i < FA_Q * (D / 4); i += blockDim.x) {
+        const unsigned r = i / (D / 4), dd = 4u * (i % (D / 4));
+        *(float4 *) &qs[r][dd] = t0 + r < n_q
+                                         ? *(const float4 *) &q[((t0 + r) * hq + h) * D + dd]
+                                         : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     }
-    /* The block's key range: the first row's window start to the last
-     * row's causal end. */
     const u64 t_last = (t0 + FA_Q < n_q ? t0 + FA_Q : n_q) - 1;
     const u64 p_last = q_offset + t_last, p_first = q_offset + t0;
     const u64 k_hi   = n_kv == 0 ? 0 : p_last < n_kv - 1 ? p_last : n_kv - 1;
     const u64 k_lo   = window > 0 && p_first + 1 > window ? p_first + 1 - window : 0;
-    float     m[FA_RW], l[FA_RW], o[FA_RW][DL];
-    for (int r = 0; r < FA_RW; r++) {
+    float     m[4], l[4], o[4][NG][4];
+#pragma unroll
+    for (int r = 0; r < 4; r++) {
         m[r] = -INFINITY;
         l[r] = 0.0f;
-        for (int i = 0; i < DL; i++)
-            o[r][i] = 0.0f;
+#pragma unroll
+        for (int g = 0; g < NG; g++)
+            o[r][g][0] = o[r][g][1] = o[r][g][2] = o[r][g][3] = 0.0f;
     }
     for (u64 kb = k_lo; n_kv > 0 && kb <= k_hi; kb += FA_K) {
         __syncthreads(); /* qs written; the last tile's V read */
-        for (unsigned i = t; i < FA_K * D; i += blockDim.x) {
-            const unsigned j = i / D, dd = i % D;
-            const u64      key = kb + j, at = (key * hkv + kvh) * D + dd;
-            kv[j][dd]          = key <= k_hi ? (f16 ? __half2float(((const __half *) k)[at])
-                                                    : ((const float *) k)[at])
-                                             : 0.0f;
+        for (unsigned i = t; i < FA_K * (D / 4); i += blockDim.x) {
+            const unsigned j = i / (D / 4), dd = 4u * (i % (D / 4));
+            const u64      key = kb + j;
+            *(float4 *) &kv[j][dd] = key <= k_hi ? fa_ld4<D>(k, (key * hkv + kvh) * D + dd, f16)
+                                                 : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         }
         __syncthreads();
-        float s[FA_RW];
-        for (int r = 0; r < FA_RW; r++)
-            s[r] = 0.0f;
+        float s[4][2] = {};
+#pragma unroll 4
         for (unsigned dd = 0; dd < D; dd += 4u) {
-            const float k0 = kv[lane][dd], k1 = kv[lane][dd + 1], k2 = kv[lane][dd + 2],
-                        k3 = kv[lane][dd + 3];
+            const float4 k0 = *(const float4 *) &kv[2u * tx][dd];
+            const float4 k1 = *(const float4 *) &kv[2u * tx + 1u][dd];
 #pragma unroll
-            for (int r = 0; r < FA_RW; r++) {
-                const float4 qv = *(const float4 *) &qs[FA_RW * warp + r][dd];
-                s[r] += qv.x * k0 + qv.y * k1 + qv.z * k2 + qv.w * k3;
+            for (int r = 0; r < 4; r++) {
+                const float4 qv = *(const float4 *) &qs[4u * ty + r][dd];
+                s[r][0] += qv.x * k0.x + qv.y * k0.y + qv.z * k0.z + qv.w * k0.w;
+                s[r][1] += qv.x * k1.x + qv.y * k1.y + qv.z * k1.z + qv.w * k1.w;
             }
         }
-        const u64 key = kb + lane;
+        float p[4][2];
 #pragma unroll
-        for (int r = 0; r < FA_RW; r++) {
-            const u64  tr = t0 + FA_RW * warp + r, pos = q_offset + tr;
-            const bool ok = tr < n_q && key <= k_hi && key <= pos &&
-                            (window == 0 || key + window > pos);
-            float bm = ok ? s[r] : -INFINITY;
-            for (int off = 16; off > 0; off >>= 1)
+        for (int r = 0; r < 4; r++) {
+            const u64 tr = t0 + 4u * ty + r, pos = q_offset + tr;
+            float     bm = -INFINITY;
+            bool      ok[2];
+#pragma unroll
+            for (int c = 0; c < 2; c++) {
+                const u64 key = kb + 2u * tx + c;
+                ok[c]         = tr < n_q && key <= k_hi && key <= pos &&
+                        (window == 0 || key + window > pos);
+                bm = fmaxf(bm, ok[c] ? s[r][c] : -INFINITY);
+            }
+            for (int off = 8; off > 0; off >>= 1) /* the 16 threads of these rows */
                 bm = fmaxf(bm, __shfl_xor_sync(0xffffffffu, bm, off));
-            float p = 0.0f;
+            p[r][0] = p[r][1] = 0.0f;
             if (bm != -INFINITY) {
                 if (bm > m[r]) {
                     const float dm = m[r] - bm; /* -inf on the row's first keys */
-                    const float c  = dm < ATTN_EXP_FLOOR ? 0.0f : expf(dm);
-                    l[r] *= c;
-                    for (int i = 0; i < DL; i++)
-                        o[r][i] *= c;
+                    const float cf = dm < ATTN_EXP_FLOOR ? 0.0f : expf(dm);
+                    l[r] *= cf;
+#pragma unroll
+                    for (int g = 0; g < NG; g++) {
+                        o[r][g][0] *= cf;
+                        o[r][g][1] *= cf;
+                        o[r][g][2] *= cf;
+                        o[r][g][3] *= cf;
+                    }
                     m[r] = bm;
                 }
-                p = ok ? expf(fmaxf(s[r] - m[r], ATTN_EXP_FLOOR)) : 0.0f;
-                float ls = p;
-                for (int off = 16; off > 0; off >>= 1)
-                    ls += __shfl_xor_sync(0xffffffffu, ls, off);
-                l[r] += ls;
+#pragma unroll
+                for (int c = 0; c < 2; c++)
+                    p[r][c] = ok[c] ? expf(fmaxf(s[r][c] - m[r], ATTN_EXP_FLOOR)) : 0.0f;
             }
-            ps[FA_RW * warp + r][lane] = p;
+            /* outside the branch: the warp's two row groups may differ */
+            float ls = p[r][0] + p[r][1];
+            for (int off = 8; off > 0; off >>= 1)
+                ls += __shfl_xor_sync(0xffffffffu, ls, off);
+            l[r] += ls;
         }
-        __syncthreads(); /* every warp done with K */
-        for (unsigned i = t; i < FA_K * D; i += blockDim.x) {
-            const unsigned j = i / D, dd = i % D;
-            const u64      key = kb + j, at = (key * hkv + kvh) * D + dd;
-            kv[j][dd]          = key <= k_hi ? (f16 ? __half2float(((const __half *) v)[at])
-                                                    : ((const float *) v)[at])
-                                             : 0.0f;
+        __syncthreads(); /* every thread done with K */
+        for (unsigned i = t; i < FA_K * (D / 4); i += blockDim.x) {
+            const unsigned j = i / (D / 4), dd = 4u * (i % (D / 4));
+            const u64      key = kb + j;
+            *(float4 *) &kv[j][dd] = key <= k_hi ? fa_ld4<D>(v, (key * hkv + kvh) * D + dd, f16)
+                                                 : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         }
         __syncthreads();
-        for (unsigned j = 0; j < FA_K; j++) {
-            float vv[DL];
+#pragma unroll 2
+        for (unsigned j = 0; j < FA_K; j += 2u) {
 #pragma unroll
-            for (int i = 0; i < DL; i++)
-                vv[i] = kv[j][lane + 32u * i];
+            for (unsigned c = 0; c < 2u; c++) {
+                float4 vv[NG];
 #pragma unroll
-            for (int r = 0; r < FA_RW; r++) {
-                const float pj = ps[FA_RW * warp + r][j];
+                for (int g = 0; g < NG; g++)
+                    vv[g] = *(const float4 *) &kv[j + c][4u * tx + 64u * g];
 #pragma unroll
-                for (int i = 0; i < DL; i++)
-                    o[r][i] += pj * vv[i];
+                for (int r = 0; r < 4; r++) {
+                    const float pj = __shfl_sync(0xffffffffu, p[r][c], half | (j / 2u));
+#pragma unroll
+                    for (int g = 0; g < NG; g++) {
+                        o[r][g][0] += pj * vv[g].x;
+                        o[r][g][1] += pj * vv[g].y;
+                        o[r][g][2] += pj * vv[g].z;
+                        o[r][g][3] += pj * vv[g].w;
+                    }
+                }
             }
         }
     }
 #pragma unroll
-    for (int r = 0; r < FA_RW; r++) {
-        const u64 tr = t0 + FA_RW * warp + r;
+    for (int r = 0; r < 4; r++) {
+        const u64 tr = t0 + 4u * ty + r;
         if (tr >= n_q)
             continue;
         const float inv = l[r] > 0.0f ? 1.0f / l[r] : 0.0f;
-        for (int i = 0; i < DL; i++)
-            out[(tr * hq + h) * D + lane + 32u * i] = o[r][i] * inv;
+#pragma unroll
+        for (int g = 0; g < NG; g++)
+            *(float4 *) &out[(tr * hq + h) * D + 4u * tx + 64u * g] =
+                    make_float4(o[r][g][0] * inv, o[r][g][1] * inv, o[r][g][2] * inv,
+                                o[r][g][3] * inv);
     }
 }
 
-#define FA_KERNEL(dl)                                                                          \
-    extern "C" __global__ void __launch_bounds__(FA_T)                                          \
-            geist_attention_fa##dl(const float *q, const void *k, const void *v, float *out,   \
-                                   u64 n_q, u64 n_kv, u64 q_offset, u64 hq, u64 hkv,           \
-                                   u64 window, int f16) {                                      \
-        fa_body<dl>(q, k, v, out, n_q, n_kv, q_offset, hq, hkv, window, f16);                  \
+#define FA_KERNEL(d)                                                                           \
+    extern "C" __global__ void __launch_bounds__(256)                                          \
+            geist_attention_fa##d(const float *q, const void *k, const void *v, float *out,    \
+                                  u64 n_q, u64 n_kv, u64 q_offset, u64 hq, u64 hkv,            \
+                                  u64 window, int f16) {                                       \
+        fa_body<d>(q, k, v, out, n_q, n_kv, q_offset, hq, hkv, window, f16);                   \
     }
-FA_KERNEL(2)
-FA_KERNEL(4)
+FA_KERNEL(64)
+FA_KERNEL(128)
 
 /* ---- argmax -------------------------------------------------------------- */
 

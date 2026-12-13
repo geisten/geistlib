@@ -156,6 +156,11 @@ static void cu_destroy_state(struct geist_backend *be, struct cu_state *st) {
 }
 
 /* The modules and every kernel the backend launches. */
+/* ops.cu fa_body's dynamic shared memory: FA_Q + FA_K rows of D + 4. */
+static size_t cu_fa_shared(size_t d) {
+    return (64 + 32) * (d + 4) * sizeof(float);
+}
+
 [[nodiscard]] static enum geist_status cu_load_kernels(struct geist_backend *be,
                                                        struct cu_state      *st) {
     enum geist_status s = cu_module(be, st, ew_ptx, "ew", &st->ew_mod);
@@ -182,8 +187,8 @@ static void cu_destroy_state(struct geist_backend *be, struct cu_state *st) {
             {&st->k_attention, st->ops_mod, "geist_attention"},
             {&st->k_attn_combine, st->ops_mod, "geist_attention_combine"},
             {&st->k_rmsnorm_rows, st->ops_mod, "geist_rmsnorm_rows_f32"},
-            {&st->k_attn_fa2, st->ops_mod, "geist_attention_fa2"},
-            {&st->k_attn_fa4, st->ops_mod, "geist_attention_fa4"},
+            {&st->k_attn_fa64, st->ops_mod, "geist_attention_fa64"},
+            {&st->k_attn_fa128, st->ops_mod, "geist_attention_fa128"},
             {&st->k_argmax_f32, st->ops_mod, "geist_argmax_f32"},
             {&st->k_linear[CU_W_F32], st->lin_mod, "geist_linear_f32"},
             {&st->k_gemm[CU_W_F32], st->lin_mod, "geist_gemm_f32"},
@@ -232,6 +237,15 @@ static void cu_destroy_state(struct geist_backend *be, struct cu_state *st) {
     };
     for (size_t i = 0; i < sizeof k / sizeof k[0] && s == GEIST_OK; i++) {
         s = cu_call(be, st, st->fn.ModuleGetFunction(k[i].fn, k[i].mod, k[i].name), k[i].name);
+    }
+    /* The tiled attention's shared memory is past the 48 KB default. */
+    if (s == GEIST_OK) {
+        s = cu_call(be,
+                    st,
+                    st->fn.FuncSetAttribute(st->k_attn_fa128,
+                                            CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                                            (int) cu_fa_shared(128)),
+                    "cuFuncSetAttribute(attention_fa128)");
     }
     return s;
 }
@@ -675,8 +689,8 @@ constexpr size_t       CU_ATTN_DPT        = 4;   /* ops.cu ATTN_DPT */
 constexpr size_t       CU_ATTN_CHUNK      = 64;  /* split attention: keys per block, at least */
 constexpr size_t       CU_ATTN_SPLIT_MAX  = 64;  /* split attention: blocks per (row, head) */
 constexpr size_t       CU_ATTN_SPLIT_ROWS = 136; /* split below this many (row, head) blocks */
-constexpr size_t       CU_FA_ROWS         = 32;  /* ops.cu FA_Q */
-constexpr unsigned int CU_FA_THREADS      = 256; /* ops.cu FA_T */
+constexpr size_t       CU_FA_ROWS         = 64;  /* ops.cu FA_Q */
+constexpr unsigned int CU_FA_THREADS      = 256; /* ops.cu fa_body: 16 x 16 */
 constexpr size_t       CU_FA_MIN_ROWS     = 16;  /* tiled attention from this many rows */
 constexpr unsigned int CU_LIN_WARPS       = 4;   /* linear.cu LIN_WARPS */
 constexpr unsigned int CU_LIN_ROWS        = 8;   /* linear.cu LIN_ROWS */
@@ -692,13 +706,14 @@ constexpr unsigned int CU_GRID_MAX_Y      = 0xffffu;
 
 /* Launch fn on a gx x gy grid of bx threads and wait for it.
  * ponytail: a sync per launch (see the file comment). */
-[[nodiscard]] static enum geist_status cu_launch(struct cu_state *st,
-                                                 CUfunction       fn,
-                                                 size_t           gx,
-                                                 size_t           gy,
-                                                 unsigned int     bx,
-                                                 void            *params[static 1],
-                                                 const char      *what) {
+[[nodiscard]] static enum geist_status cu_launch_shm(struct cu_state *st,
+                                                     CUfunction       fn,
+                                                     size_t           gx,
+                                                     size_t           gy,
+                                                     unsigned int     bx,
+                                                     unsigned int     shared_bytes,
+                                                     void            *params[static 1],
+                                                     const char      *what) {
     if (gx == 0 || gy == 0 || gx > CU_GRID_MAX_X || gy > CU_GRID_MAX_Y) {
         geist_backend_set_error(
                 st->backend, GEIST_E_INVALID_ARG, "cuda: %s: grid out of range", what);
@@ -715,7 +730,7 @@ constexpr unsigned int CU_GRID_MAX_Y      = 0xffffu;
                                         bx,
                                         1,
                                         1,
-                                        0,
+                                        shared_bytes,
                                         nullptr,
                                         params,
                                         nullptr),
@@ -726,6 +741,16 @@ constexpr unsigned int CU_GRID_MAX_Y      = 0xffffu;
     }
     st->pending = s == GEIST_OK && !st->sync_each;
     return s;
+}
+
+[[nodiscard]] static enum geist_status cu_launch(struct cu_state *st,
+                                                 CUfunction       fn,
+                                                 size_t           gx,
+                                                 size_t           gy,
+                                                 unsigned int     bx,
+                                                 void            *params[static 1],
+                                                 const char      *what) {
+    return cu_launch_shm(st, fn, gx, gy, bx, 0, params, what);
 }
 
 /* A 1-D grid-stride kernel over n elements. */
@@ -967,20 +992,21 @@ cu_gelu_tanh(struct geist_backend *be, const struct geist_tensor *x, struct geis
         n_split = n_split < CU_ATTN_SPLIT_MAX ? n_split : CU_ATTN_SPLIT_MAX;
         chunk   = (n_kv + n_split - 1) / n_split;
     }
-    /* Prefill rows with head_dim 64 or 128: the tiled kernel, 32 rows of a
+    /* Prefill rows with head_dim 64 or 128: the tiled kernel, 64 rows of a
      * head per block sharing each key tile (GEIST_CUDA_FA=0: per row). */
     if (n_split == 1 && n_q >= CU_FA_MIN_ROWS && (d == 64 || d == 128) &&
         geist_env_flag("GEIST_CUDA_FA", true)) {
         unsigned long long fa[] = {n_q, n_kv, q_offset, hq, hkv, sliding_window};
         int                f16v = f16 ? 1 : 0;
         void *fp[] = {&pq, &pk, &pv, &po, &fa[0], &fa[1], &fa[2], &fa[3], &fa[4], &fa[5], &f16v};
-        return cu_launch(st,
-                         d == 64 ? st->k_attn_fa2 : st->k_attn_fa4,
-                         (n_q + CU_FA_ROWS - 1) / CU_FA_ROWS,
-                         hq,
-                         CU_FA_THREADS,
-                         fp,
-                         "attention_fa");
+        return cu_launch_shm(st,
+                             d == 64 ? st->k_attn_fa64 : st->k_attn_fa128,
+                             (n_q + CU_FA_ROWS - 1) / CU_FA_ROWS,
+                             hq,
+                             CU_FA_THREADS,
+                             (unsigned int) cu_fa_shared(d),
+                             fp,
+                             "attention_fa");
     }
     CUdeviceptr part = 0;
     if (n_split > 1) {
