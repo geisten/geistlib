@@ -49,7 +49,7 @@
    "what": "(void **) casts, as in safe_free((void **) &p)"
   },
   "void_ptr": {
-   "max": 1368,
+   "max": 1369,
    "what": "void * (one per `void` followed by `*`)"
   },
   "void_ptr_cast": {

@@ -180,6 +180,8 @@ static void cu_destroy_state(struct geist_backend *be, struct cu_state *st) {
             {&st->k_rope_f32, st->ops_mod, "geist_rope_f32"},
             {&st->k_attention, st->ops_mod, "geist_attention"},
             {&st->k_attn_combine, st->ops_mod, "geist_attention_combine"},
+            {&st->k_attn_fa2, st->ops_mod, "geist_attention_fa2"},
+            {&st->k_attn_fa4, st->ops_mod, "geist_attention_fa4"},
             {&st->k_argmax_f32, st->ops_mod, "geist_argmax_f32"},
             {&st->k_linear[CU_W_F32], st->lin_mod, "geist_linear_f32"},
             {&st->k_gemm[CU_W_F32], st->lin_mod, "geist_gemm_f32"},
@@ -671,6 +673,9 @@ constexpr size_t       CU_ATTN_DPT        = 4;   /* ops.cu ATTN_DPT */
 constexpr size_t       CU_ATTN_CHUNK      = 64;  /* split attention: keys per block, at least */
 constexpr size_t       CU_ATTN_SPLIT_MAX  = 64;  /* split attention: blocks per (row, head) */
 constexpr size_t       CU_ATTN_SPLIT_ROWS = 136; /* split below this many (row, head) blocks */
+constexpr size_t       CU_FA_ROWS         = 32;  /* ops.cu FA_Q */
+constexpr unsigned int CU_FA_THREADS      = 256; /* ops.cu FA_T */
+constexpr size_t       CU_FA_MIN_ROWS     = 16;  /* tiled attention from this many rows */
 constexpr unsigned int CU_LIN_WARPS       = 4;   /* linear.cu LIN_WARPS */
 constexpr unsigned int CU_LIN_ROWS        = 8;   /* linear.cu LIN_ROWS */
 constexpr size_t       CU_GEMM_TILE       = 64;  /* linear.cu GM = GN */
@@ -955,6 +960,21 @@ cu_gelu_tanh(struct geist_backend *be, const struct geist_tensor *x, struct geis
         n_split = (n_kv + CU_ATTN_CHUNK - 1) / CU_ATTN_CHUNK;
         n_split = n_split < CU_ATTN_SPLIT_MAX ? n_split : CU_ATTN_SPLIT_MAX;
         chunk   = (n_kv + n_split - 1) / n_split;
+    }
+    /* Prefill rows with head_dim 64 or 128: the tiled kernel, 32 rows of a
+     * head per block sharing each key tile (GEIST_CUDA_FA=0: per row). */
+    if (n_split == 1 && n_q >= CU_FA_MIN_ROWS && (d == 64 || d == 128) &&
+        geist_env_flag("GEIST_CUDA_FA", true)) {
+        unsigned long long fa[] = {n_q, n_kv, q_offset, hq, hkv, sliding_window};
+        int                f16v = f16 ? 1 : 0;
+        void *fp[] = {&pq, &pk, &pv, &po, &fa[0], &fa[1], &fa[2], &fa[3], &fa[4], &fa[5], &f16v};
+        return cu_launch(st,
+                         d == 64 ? st->k_attn_fa2 : st->k_attn_fa4,
+                         (n_q + CU_FA_ROWS - 1) / CU_FA_ROWS,
+                         hq,
+                         CU_FA_THREADS,
+                         fp,
+                         "attention_fa");
     }
     CUdeviceptr part = 0;
     if (n_split > 1) {

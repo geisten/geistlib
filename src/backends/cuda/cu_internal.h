@@ -159,7 +159,8 @@ struct cu_state {
     CUmodule              ops_mod; /* kernels/ops.cu */
     CUmodule              lin_mod; /* kernels/linear.cu */
     CUfunction k_add_f32, k_mul_f32, k_scale_f32, k_add_bias_f32, k_silu_f32, k_gelu_tanh_f32,
-            k_rmsnorm_f32, k_rope_f32, k_attention, k_argmax_f32, k_attn_combine;
+            k_rmsnorm_f32, k_rope_f32, k_attention, k_argmax_f32, k_attn_combine, k_attn_fa2,
+            k_attn_fa4;
     CUfunction        k_linear[CU_W_COUNT];
     CUfunction        k_gemm[CU_W_COUNT];
     CUfunction        k_gemvq[CU_W_COUNT];  /* int8 decode GEMV; 0 for F32/F16 */
