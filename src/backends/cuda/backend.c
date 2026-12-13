@@ -180,6 +180,7 @@ static void cu_destroy_state(struct geist_backend *be, struct cu_state *st) {
             {&st->k_rope_f32, st->ops_mod, "geist_rope_f32"},
             {&st->k_attention, st->ops_mod, "geist_attention"},
             {&st->k_attn_combine, st->ops_mod, "geist_attention_combine"},
+            {&st->k_rmsnorm_rows, st->ops_mod, "geist_rmsnorm_rows_f32"},
             {&st->k_attn_fa2, st->ops_mod, "geist_attention_fa2"},
             {&st->k_attn_fa4, st->ops_mod, "geist_attention_fa4"},
             {&st->k_argmax_f32, st->ops_mod, "geist_argmax_f32"},
@@ -667,6 +668,7 @@ static void cu_buffer_unmap(struct geist_buffer *buf) {
 /* ---- Launches ----------------------------------------------------------- */
 
 constexpr unsigned int CU_ROW_BLOCK       = 256; /* rmsnorm: threads per row */
+constexpr size_t       CU_ROW_SHORT       = 256; /* rmsnorm: a warp per row up to here (qk-norm) */
 constexpr unsigned int CU_ATTN_BLOCK      = 128; /* attention: threads per (row, head) */
 constexpr size_t       CU_ATTN_DPT        = 4;   /* ops.cu ATTN_DPT */
 constexpr size_t       CU_ATTN_CHUNK      = 64;  /* split attention: keys per block, at least */
@@ -884,10 +886,14 @@ cu_gelu_tanh(struct geist_backend *be, const struct geist_tensor *x, struct geis
         (size_t) x->shape[x->ndim - 1] != nw || nx % nw != 0) {
         return cu_bad(be, "rmsnorm");
     }
-    unsigned long long feat     = nw;
-    void              *params[] = {&px, &pw, &py, &feat, &eps};
-    struct cu_state   *st       = be->state;
-    return cu_launch(st, st->k_rmsnorm_f32, nx / nw, 1, CU_ROW_BLOCK, params, "rmsnorm");
+    unsigned long long feat = nw, rows = nx / nw;
+    struct cu_state   *st = be->state;
+    if (feat <= CU_ROW_SHORT) { /* a warp per row */
+        void *rp[] = {&px, &pw, &py, &feat, &eps, &rows};
+        return cu_launch(st, st->k_rmsnorm_rows, (rows + 7) / 8, 1, 256, rp, "rmsnorm");
+    }
+    void *params[] = {&px, &pw, &py, &feat, &eps};
+    return cu_launch(st, st->k_rmsnorm_f32, rows, 1, CU_ROW_BLOCK, params, "rmsnorm");
 }
 
 /* x [seq, heads, head_dim] in place; cos/sin [seq, n_rot] (rope_apply). */

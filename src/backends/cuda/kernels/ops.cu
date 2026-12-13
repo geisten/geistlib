@@ -109,22 +109,54 @@ __device__ float block_max_f(float v, float *red) {
     return r;
 }
 
+/* sum x[i]^2 over i = i0, i0 + step, ...: four squares in f32 (error
+ * ~2^-24 each), their sums in double. FP64 runs at 1/32 rate on Turing;
+ * one double add per four elements instead of a convert and DFMA each
+ * took the qk-norm from FP64-bound to memory-bound. */
+__device__ double sq4_d(const float *xr, u64 feat, u64 i0, u64 step) {
+    double s = 0.0;
+    u64    i = i0;
+    for (; i + 3u * step < feat; i += 4u * step) {
+        const float a = xr[i], b = xr[i + step], c = xr[i + 2u * step], d = xr[i + 3u * step];
+        s += (double) fmaf(a, a, fmaf(b, b, fmaf(c, c, d * d)));
+    }
+    for (; i < feat; i += step)
+        s += (double) (xr[i] * xr[i]);
+    return s;
+}
+
 /* y = x * w * rsqrt(mean(x^2) + eps), one block per row of `feat`
- * elements; the sum of squares in double, as cpu_scalar. y may alias x. */
+ * elements; the sum of squares in double (sq4_d), as cpu_scalar. y may
+ * alias x. */
 extern "C" __global__ void geist_rmsnorm_f32(const float *x, const float *w, float *y, u64 feat,
                                              float eps) {
     __shared__ double red[32];
     const float      *xr = x + blockIdx.x * feat;
     float            *yr = y + blockIdx.x * feat;
-    double            s  = 0.0;
-    for (u64 i = threadIdx.x; i < feat; i += blockDim.x) {
-        s += (double) xr[i] * (double) xr[i];
-    }
-    s               = block_sum_d(s, red);
+    double            s  = sq4_d(xr, feat, threadIdx.x, blockDim.x);
+    s                    = block_sum_d(s, red);
     const float inv = (float) (1.0 / sqrt(s / (double) feat + (double) eps));
     for (u64 i = threadIdx.x; i < feat; i += blockDim.x) {
         yr[i] = xr[i] * inv * w[i];
     }
+}
+
+/* geist_rmsnorm_f32 for short rows (qk-norm: head_dim 128): a warp per row,
+ * 8 rows a block, no barriers; same double sum. */
+extern "C" __global__ void geist_rmsnorm_rows_f32(const float *x, const float *w, float *y,
+                                                  u64 feat, float eps, u64 rows) {
+    const u64 r = (u64) blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (r >= rows)
+        return;
+    const unsigned lane = threadIdx.x & 31u;
+    const float   *xr   = x + r * feat;
+    float         *yr   = y + r * feat;
+    double         s    = sq4_d(xr, feat, lane, 32u);
+    for (int o = 16; o > 0; o >>= 1)
+        s += __shfl_xor_sync(0xffffffffu, s, o);
+    const float inv = (float) (1.0 / sqrt(s / (double) feat + (double) eps));
+    for (u64 i = lane; i < feat; i += 32u)
+        yr[i] = xr[i] * inv * w[i];
 }
 
 /* rope_apply in place: x [seq, heads, head_dim], cos/sin [seq, n_rot]; the

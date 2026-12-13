@@ -517,7 +517,13 @@ __device__ void gemvq_row_body(const signed char *__restrict__ qx, const float *
  * (written while the other computes, one barrier a stage; no cp.async on
  * sm_75) was slower: Q4_K 5120x5120 728 -> 926 us at k 64 (40 KB, one
  * block a SM), 888 us at k 32 (23 KB): two blocks a SM already hide each
- * other's barriers. */
+ * other's barriers.
+ * The scaling is the limit, not the IMMA: per 32 elements the group loop
+ * issues 32 IMMA and 132 FP32-pipe instructions (Q4_K SASS), and without
+ * loads the kernel still takes 545 of 728 us. Integer K-quant scales (x
+ * per 256, S += sc * c, f32 once per superblock) cut that to 67, but need
+ * a second accumulator set: 178 registers, one block a SM, Q4_K 728 ->
+ * 821 us; Q6_K (no min) 2572 -> 2338 us at k 128. */
 #ifndef MQ_M
 #define MQ_M 128
 #endif

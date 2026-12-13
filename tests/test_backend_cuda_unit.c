@@ -403,6 +403,7 @@ static void test_prims(void) {
     x[3]                         = -95.0f; /* silu's overflow-safe branch */
     const struct ew_arg  ew      = {.rows = R, .cols = C, .s = 0.125f};
     const struct ew_arg  rn      = {.rows = R, .cols = C, .s = 1e-6f};
+    const struct ew_arg  rns     = {.rows = R * 5, .cols = C / 5, .s = 1e-6f}; /* warp per row */
     const struct op_case cases[] = {
             {"mul", 2, {R * C, R * C}, {x, z}, R * C, 0.0, run_mul, &ew},
             {"silu", 1, {R * C}, {x}, R * C, 1e-6, run_silu, &ew},
@@ -410,6 +411,7 @@ static void test_prims(void) {
             {"scale_f32", 1, {R * C}, {x}, R * C, 0.0, run_scale, &ew},
             {"add_bias", 2, {R * C, C}, {x, w}, R * C, 0.0, run_add_bias, &ew},
             {"rmsnorm", 2, {R * C, C}, {x, w}, R * C, 1e-6, run_rmsnorm, &rn},
+            {"rmsnorm short", 2, {R * C, C / 5}, {x, w}, R * C, 1e-6, run_rmsnorm, &rns},
     };
     for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
         op_check(&cases[i]);
