@@ -208,7 +208,6 @@ static void cu_destroy_state(struct geist_backend *be, struct cu_state *st) {
             {&st->k_gemm[CU_W_Q6_K], st->lin_mod, "geist_gemm_q6_K"},
             {&st->k_gemm2[CU_W_Q6_K], st->lin_mod, "geist_gemm2_q6_K"},
             {&st->k_quant_q8, st->lin_mod, "geist_quant_q8"},
-            {&st->k_quant_q8k, st->lin_mod, "geist_quant_q8k"},
             {&st->k_x_f16, st->lin_mod, "geist_x_f16"},
             {&st->k_gemvq[CU_W_Q8_0], st->lin_mod, "geist_gemvq_q8_0"},
             {&st->k_mmq[CU_W_Q8_0], st->lin_mod, "geist_mmq_q8_0"},
@@ -1143,9 +1142,7 @@ cu_wtype_of(uint16_t dtype, enum cu_wtype *type, size_t *block_elems, size_t *bl
                                               CUdeviceptr             x,
                                               CUdeviceptr             w,
                                               CUdeviceptr             y) {
-    /* The K-quants take x per 256 (Q8_K), the per-32 types per 32 (linear.cu). */
-    const bool        kq = cw->type == CU_W_Q4_K || cw->type == CU_W_Q5_K || cw->type == CU_W_Q6_K;
-    const size_t      nb = n_in / (kq ? 256 : 32);
+    const size_t      nb = n_in / 32; /* x scales: one per 32 */
     size_t            qb = 0, db = 0, total = 0;
     enum geist_status s = GEIST_E_OOM;
     if (!ckd_mul(&qb, m, n_in) && !ckd_mul(&db, m * nb, sizeof(float)) &&
@@ -1158,7 +1155,7 @@ cu_wtype_of(uint16_t dtype, enum cu_wtype *type, size_t *block_elems, size_t *bl
     CUdeviceptr        qx = st->q8, dx = st->q8 + (qb + 15) / 16 * 16;
     unsigned long long qa[] = {n_in, m, x_stride};
     void              *qp[] = {&x, &qx, &dx, &qa[0], &qa[1], &qa[2]};
-    s = cu_launch(st, kq ? st->k_quant_q8k : st->k_quant_q8, (m * nb + 7) / 8, 1, 256, qp, "quant");
+    s                       = cu_launch(st, st->k_quant_q8, (m * nb + 7) / 8, 1, 256, qp, "quant");
     if (s != GEIST_OK) {
         return s;
     }

@@ -9,4 +9,4 @@
   splits the keys over several blocks; prefill attention tiles 32 query
   rows per block over shared key tiles (`GEIST_CUDA_FA=0`: per row).
   RTX 2080 Ti, Qwen3-14B Q4_K_M:
-  pp512 46 -> 895 tok/s, tg64 6.0 -> 48.4 tok/s.
+  pp512 46 -> 1035 tok/s, tg64 6.0 -> 48.4 tok/s.
