@@ -206,18 +206,25 @@ static void cu_destroy_state(struct geist_backend *be, struct cu_state *st) {
             {&st->k_gemm[CU_W_Q6_K], st->lin_mod, "geist_gemm_q6_K"},
             {&st->k_gemm2[CU_W_Q6_K], st->lin_mod, "geist_gemm2_q6_K"},
             {&st->k_quant_q8, st->lin_mod, "geist_quant_q8"},
+            {&st->k_quant_q8k, st->lin_mod, "geist_quant_q8k"},
             {&st->k_x_f16, st->lin_mod, "geist_x_f16"},
             {&st->k_gemvq[CU_W_Q8_0], st->lin_mod, "geist_gemvq_q8_0"},
+            {&st->k_mmq[CU_W_Q8_0], st->lin_mod, "geist_mmq_q8_0"},
             {&st->k_gemvq1[CU_W_Q8_0], st->lin_mod, "geist_gemvq1_q8_0"},
             {&st->k_gemvq[CU_W_Q4_0], st->lin_mod, "geist_gemvq_q4_0"},
+            {&st->k_mmq[CU_W_Q4_0], st->lin_mod, "geist_mmq_q4_0"},
             {&st->k_gemvq1[CU_W_Q4_0], st->lin_mod, "geist_gemvq1_q4_0"},
             {&st->k_gemvq[CU_W_Q5_0], st->lin_mod, "geist_gemvq_q5_0"},
+            {&st->k_mmq[CU_W_Q5_0], st->lin_mod, "geist_mmq_q5_0"},
             {&st->k_gemvq1[CU_W_Q5_0], st->lin_mod, "geist_gemvq1_q5_0"},
             {&st->k_gemvq[CU_W_Q4_K], st->lin_mod, "geist_gemvq_q4_K"},
+            {&st->k_mmq[CU_W_Q4_K], st->lin_mod, "geist_mmq_q4_K"},
             {&st->k_gemvq1[CU_W_Q4_K], st->lin_mod, "geist_gemvq1_q4_K"},
             {&st->k_gemvq[CU_W_Q5_K], st->lin_mod, "geist_gemvq_q5_K"},
+            {&st->k_mmq[CU_W_Q5_K], st->lin_mod, "geist_mmq_q5_K"},
             {&st->k_gemvq1[CU_W_Q5_K], st->lin_mod, "geist_gemvq1_q5_K"},
             {&st->k_gemvq[CU_W_Q6_K], st->lin_mod, "geist_gemvq_q6_K"},
+            {&st->k_mmq[CU_W_Q6_K], st->lin_mod, "geist_mmq_q6_K"},
             {&st->k_gemvq1[CU_W_Q6_K], st->lin_mod, "geist_gemvq1_q6_K"},
     };
     for (size_t i = 0; i < sizeof k / sizeof k[0] && s == GEIST_OK; i++) {
@@ -670,6 +677,9 @@ constexpr size_t       CU_GEMM_TILE       = 64;  /* linear.cu GM = GN */
 constexpr unsigned int CU_GQ_WARPS        = 2;   /* linear.cu GQ_WARPS */
 constexpr size_t       CU_GEMM2_M         = 128; /* linear.cu G2M */
 constexpr size_t       CU_GEMM2_N         = 64;  /* linear.cu G2N */
+constexpr size_t       CU_MMQ_M           = 128; /* linear.cu MQ_M */
+constexpr size_t       CU_MMQ_N           = 64;  /* linear.cu MQ_N */
+constexpr unsigned int CU_MMQ_THREADS     = 256; /* linear.cu MQ_T */
 constexpr unsigned int CU_GRID_MAX_X      = 0x7fffffffu;
 constexpr unsigned int CU_GRID_MAX_Y      = 0xffffu;
 
@@ -1101,6 +1111,48 @@ cu_wtype_of(uint16_t dtype, enum cu_wtype *type, size_t *block_elems, size_t *bl
                      "gemvq");
 }
 
+/* Prefill y = x W^T on quantized weights: x to int8, then the int8
+ * tensor-core MMQ. n_in % 256 == 0. */
+[[nodiscard]] static enum geist_status cu_mmq(struct cu_state        *st,
+                                              const struct cu_weight *cw,
+                                              size_t                  n_in,
+                                              size_t                  n_out,
+                                              size_t                  m,
+                                              size_t                  x_stride,
+                                              size_t                  y_stride,
+                                              CUdeviceptr             x,
+                                              CUdeviceptr             w,
+                                              CUdeviceptr             y) {
+    /* The K-quants take x per 256 (Q8_K), the per-32 types per 32 (linear.cu). */
+    const bool        kq = cw->type == CU_W_Q4_K || cw->type == CU_W_Q5_K || cw->type == CU_W_Q6_K;
+    const size_t      nb = n_in / (kq ? 256 : 32);
+    size_t            qb = 0, db = 0, total = 0;
+    enum geist_status s = GEIST_E_OOM;
+    if (!ckd_mul(&qb, m, n_in) && !ckd_mul(&db, m * nb, sizeof(float)) &&
+        !ckd_add(&total, (qb + 15) / 16 * 16, db)) {
+        s = cu_q8_reserve(st, total);
+    }
+    if (s != GEIST_OK) {
+        return s;
+    }
+    CUdeviceptr        qx = st->q8, dx = st->q8 + (qb + 15) / 16 * 16;
+    unsigned long long qa[] = {n_in, m, x_stride};
+    void              *qp[] = {&x, &qx, &dx, &qa[0], &qa[1], &qa[2]};
+    s = cu_launch(st, kq ? st->k_quant_q8k : st->k_quant_q8, (m * nb + 7) / 8, 1, 256, qp, "quant");
+    if (s != GEIST_OK) {
+        return s;
+    }
+    unsigned long long a[] = {n_in, n_out, m, cw->row_bytes, y_stride};
+    void              *p[] = {&qx, &dx, &w, &y, &a[0], &a[1], &a[2], &a[3], &a[4]};
+    return cu_launch(st,
+                     st->k_mmq[cw->type],
+                     (m + CU_MMQ_M - 1) / CU_MMQ_M,
+                     (n_out + CU_MMQ_N - 1) / CU_MMQ_N,
+                     CU_MMQ_THREADS,
+                     p,
+                     "mmq");
+}
+
 /* Prefill y = x W^T: x to f16 once, then 128 x 64 tensor-core tiles. */
 [[nodiscard]] static enum geist_status cu_gemm2(struct cu_state        *st,
                                                 const struct cu_weight *cw,
@@ -1151,9 +1203,15 @@ cu_wtype_of(uint16_t dtype, enum cu_wtype *type, size_t *block_elems, size_t *bl
     CUdeviceptr        w        = cw->dev;
     unsigned long long a[]      = {n_in, n_out, m, cw->row_bytes, x_stride, y_stride};
     void              *params[] = {&x, &w, &y, &a[0], &a[1], &a[2], &a[3], &a[4], &a[5]};
-    if (m <= CU_LIN_ROWS && st->k_gemvq[cw->type] != nullptr && n_in % 32 == 0 &&
-        !geist_env_flag("GEIST_CUDA_F32_GEMV", false)) {
+    /* Quantized weights on int8 activations: the dp4a GEMV for m <= 8, the
+     * int8 tensor-core MMQ above (GEIST_CUDA_MMQ=0: the f16 GEMM). */
+    const bool int8 = st->k_gemvq[cw->type] != nullptr && n_in % 32 == 0 &&
+                      !geist_env_flag("GEIST_CUDA_F32_GEMV", false);
+    if (int8 && m <= CU_LIN_ROWS) {
         return cu_gemvq(st, cw, n_in, n_out, m, x_stride, y_stride, x, w, y);
+    }
+    if (int8 && n_in % 256 == 0 && geist_env_flag("GEIST_CUDA_MMQ", true)) {
+        return cu_mmq(st, cw, n_in, n_out, m, x_stride, y_stride, x, w, y);
     }
     if (m > CU_LIN_ROWS && n_in % 8 == 0 && !geist_env_flag("GEIST_CUDA_GEMM_V1", false)) {
         return cu_gemm2(st, cw, n_in, n_out, m, x_stride, y_stride, x, w, y);

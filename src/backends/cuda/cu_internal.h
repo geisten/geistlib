@@ -163,8 +163,10 @@ struct cu_state {
     CUfunction        k_linear[CU_W_COUNT];
     CUfunction        k_gemm[CU_W_COUNT];
     CUfunction        k_gemvq[CU_W_COUNT];  /* int8 decode GEMV; 0 for F32/F16 */
+    CUfunction        k_mmq[CU_W_COUNT];    /* int8 tensor-core prefill; 0 for F32/F16 */
     CUfunction        k_gemvq1[CU_W_COUNT]; /* the same for m == 1, GQ_WARPS warps a row */
     CUfunction        k_quant_q8;
+    CUfunction        k_quant_q8k;         /* x to int8 per 256, for k_mmq */
     CUfunction        k_gemm2[CU_W_COUNT]; /* prefill v2 on f16 x */
     CUfunction        k_x_f16;
     struct cu_pinned *pinned;

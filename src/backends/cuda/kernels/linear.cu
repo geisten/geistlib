@@ -304,20 +304,25 @@ __device__ __forceinline__ int pack4(const u8 *p) {
 }
 
 /* scale_min_k4 on the 12 scale bytes as aligned words (no byte loads, no
- * indexed array), times the superblock's fp16 d and dmin (one word at b). */
-__device__ __forceinline__ void kscale(const u8 *b, unsigned j, float *d, float *m) {
-    const unsigned dd = *(const unsigned *) b;
+ * indexed array): the 6-bit scale and min of sub-block j. */
+__device__ __forceinline__ void kscale_i(const u8 *b, unsigned j, unsigned *sc, unsigned *mn) {
     const unsigned s0 = *(const unsigned *) (b + 4), s1 = *(const unsigned *) (b + 8);
     const unsigned sh = 8u * (j & 3u);
-    unsigned       sc, mn;
     if (j < 4u) {
-        sc = (s0 >> sh) & 63u;
-        mn = (s1 >> sh) & 63u;
+        *sc = (s0 >> sh) & 63u;
+        *mn = (s1 >> sh) & 63u;
     } else {
         const unsigned e = (*(const unsigned *) (b + 12) >> sh) & 255u;
-        sc               = (e & 0xFu) | (((s0 >> sh) >> 6 & 3u) << 4);
-        mn               = (e >> 4) | (((s1 >> sh) >> 6 & 3u) << 4);
+        *sc              = (e & 0xFu) | (((s0 >> sh) >> 6 & 3u) << 4);
+        *mn              = (e >> 4) | (((s1 >> sh) >> 6 & 3u) << 4);
     }
+}
+
+/* ... times the superblock's fp16 d and dmin (one word at b). */
+__device__ __forceinline__ void kscale(const u8 *b, unsigned j, float *d, float *m) {
+    const unsigned dd = *(const unsigned *) b;
+    unsigned       sc, mn;
+    kscale_i(b, j, &sc, &mn);
     *d = __half2float(__ushort_as_half((unsigned short) (dd & 0xFFFFu))) * (float) sc;
     *m = __half2float(__ushort_as_half((unsigned short) (dd >> 16))) * (float) mn;
 }
@@ -495,6 +500,266 @@ __device__ void gemvq_row_body(const signed char *__restrict__ qx, const float *
         y[o] = a2;
     }
 }
+/* ---- prefill MMQ: int8 tensor cores (#625) -------------------------------
+ * y = x W^T for m > LIN_ROWS. For the K-quants x is int8 with one scale
+ * per 256 elements (geist_quant_q8k, cpu_x86's Q8_K), so within a
+ * superblock their integer sub-block scales fold into int32 sums on the INT
+ * pipe -- S += sc * c, and the min term sum_j m_j * sum(x_j) at its end --
+ * and the f32 work is once per superblock: acc += dx * (d * S - dmin *
+ * Smin). Q8_0/Q4_0/Q5_0 (fp16 scale per 32) take x with one scale per 32
+ * (geist_quant_q8, as cpu_x86 pairs them; per 256 moved qwen3-0.6b Q8_0's
+ * logits by 0.4) and scale in f32 per 32. A block
+ * computes MQ_M rows x MQ_N outputs on MQ_WR x MQ_WO warps, each TI x TJ
+ * tiles of mma.m8n8k16.s8, k = MQ_K per shared-memory step; n_in % 256 ==
+ * 0. mma.m8n8k16 fragments: A row and B column = lane / 4, k = 4 (lane %
+ * 4) .. + 3; C row = lane / 4, columns 2 (lane % 4) and + 1.
+ * ponytail: one shared-memory stage, no double buffering. */
+#ifndef MQ_M
+#define MQ_M 128
+#endif
+#ifndef MQ_N
+#define MQ_N 64
+#endif
+#ifndef MQ_WR
+#define MQ_WR 4
+#endif
+#ifndef MQ_WO
+#define MQ_WO 2
+#endif
+#ifndef MQ_K
+#define MQ_K 128
+#endif
+#ifndef MQ_MINB
+#define MQ_MINB 1
+#endif
+#define MQ_P 16
+#define MQ_T (32 * MQ_WR * MQ_WO)
+#define MQ_TI (MQ_M / MQ_WR / 8)
+#define MQ_TJ (MQ_N / MQ_WO / 8)
+#define MQ_CH (MQ_K / 32)
+
+/* One warp per 256-element block of a row: d = amax / 127, q = rint(x /
+ * d); lane l takes elements l, l + 32, ... (coalesced). */
+extern "C" __global__ void geist_quant_q8k(const float *__restrict__ x,
+                                           signed char *__restrict__ qx, float *__restrict__ dx,
+                                           u64 n_in, u64 m, u64 x_stride) {
+    const unsigned lane = threadIdx.x & 31u;
+    const u64      nb   = n_in / 256u;
+    const u64      g    = (u64) blockIdx.x * (blockDim.x / 32u) + (threadIdx.x >> 5);
+    if (g >= nb * m)
+        return;
+    const u64    r = g / nb, b = g % nb;
+    const float *xr = x + r * x_stride + 256u * b;
+    float        v[8], a = 0.0f;
+    for (int i = 0; i < 8; i++) {
+        v[i] = xr[lane + 32u * i];
+        a    = fmaxf(a, fabsf(v[i]));
+    }
+    for (int off = 16; off > 0; off >>= 1)
+        a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, off));
+    const float  d  = a / 127.0f;
+    signed char *qr = qx + r * n_in + 256u * b;
+    for (int i = 0; i < 8; i++)
+        qr[lane + 32u * i] = (signed char) (d > 0.0f ? rintf(v[i] / d) : 0.0f);
+    if (lane == 0)
+        dx[r * nb + b] = d;
+}
+
+/* int32 -> f32 without I2F (quarter rate on Turing): exact for |c| <
+ * 2^22; a 32-element product stays below 32 * 127 * 127. */
+__device__ __forceinline__ float i2f_fast(int c) {
+    return __int_as_float(c + 0x4B400000) - 12582912.0f;
+}
+
+__device__ __forceinline__ void mma8816(int &c0, int &c1, int a, int b) {
+    asm("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};"
+        : "+r"(c0), "+r"(c1)
+        : "r"(a), "r"(b));
+}
+
+template <int T>
+__device__ void mmq_body(const signed char *__restrict__ qx, const float *__restrict__ dx,
+                         const u8 *__restrict__ w, float *__restrict__ y, u64 n_in, u64 n_out,
+                         u64 m, u64 row_bytes, u64 y_stride) {
+    /* KQ: integer sub-block scales (Q4_K, Q5_K: per 32 with a min; Q6_K:
+     * int8 per 16). SG: elements per weight scale. */
+    constexpr bool     KQ  = T == W_Q4_K || T == W_Q5_K || T == W_Q6_K;
+    constexpr bool     MIN = T == W_Q4_K || T == W_Q5_K;
+    constexpr unsigned SG  = T == W_Q6_K ? 16u : 32u;
+    __shared__ __align__(16) signed char xs[MQ_M][MQ_K + MQ_P];
+    __shared__ __align__(16) signed char ws[MQ_N][MQ_K + MQ_P];
+    __shared__ int                       xsum[MQ_M][16]; /* MIN: the superblock's per-16 sums */
+    __shared__ float                     xdx[MQ_M];             /* this superblock's x scale */
+    __shared__ int                       wsc[MQ_N][16];         /* KQ: the superblock's scales */
+    __shared__ int                       wmn[MQ_N][8];          /* MIN: its mins */
+    __shared__ float2                    wdd[MQ_N];             /* KQ: d, dmin */
+    __shared__ float                     wf[MQ_N][MQ_CH];       /* !KQ: per-32 scales */
+    __shared__ float                     xd[MQ_M][MQ_CH];       /* !KQ: x's per-32 scales */
+    const unsigned t = threadIdx.x, warp = t >> 5, lane = t & 31u, g = lane >> 2, q4 = lane & 3u;
+    /* Rows vary fastest across blocks: the blocks of one weight tile run
+     * together and share it in L2. */
+    const u64      r0 = (u64) blockIdx.x * MQ_M, o0 = (u64) blockIdx.y * MQ_N;
+    const unsigned wr = (warp / MQ_WO) * (8u * MQ_TI), wo = (warp % MQ_WO) * (8u * MQ_TJ);
+    const unsigned nc = (unsigned) (n_in / 32u), nb = nc / 8u;
+    float          acc[MQ_TI][MQ_TJ][2];
+    int            si[MQ_TI][MQ_TJ][2];
+    for (int i = 0; i < MQ_TI; i++)
+        for (int j = 0; j < MQ_TJ; j++)
+            for (int e = 0; e < 2; e++) {
+                acc[i][j][e] = 0.0f;
+                si[i][j][e]                = 0;
+            }
+    for (unsigned c0 = 0; c0 < nc; c0 += MQ_CH) {
+        const unsigned sb = c0 / 8u, cs = c0 % 8u; /* superblock, its first chunk here */
+        if (!KQ) {
+            for (unsigned v = t; v < MQ_M * MQ_CH; v += MQ_T) {
+                const unsigned ri = v / MQ_CH, ch = v % MQ_CH;
+                xd[ri][ch]        = r0 + ri < m ? dx[(r0 + ri) * nc + c0 + ch] : 0.0f;
+            }
+        }
+        if (KQ && cs == 0u) { /* a new superblock: its scales */
+            for (unsigned v = t; v < MQ_M; v += MQ_T)
+                xdx[v] = r0 + v < m ? dx[(r0 + v) * nb + sb] : 0.0f;
+            {
+                for (unsigned v = t; v < MQ_N * 16u; v += MQ_T) {
+                    const unsigned oi = v / 16u, n = v % 16u;
+                    if (o0 + oi >= n_out) {
+                        wsc[oi][n] = 0;
+                        if (n < 8u)
+                            wmn[oi][n] = 0;
+                        if (n == 0u)
+                            wdd[oi] = make_float2(0.0f, 0.0f);
+                        continue;
+                    }
+                    const u8 *bk = w + (o0 + oi) * row_bytes + sb * (T == W_Q6_K ? 210u : T == W_Q5_K ? 176u : 144u);
+                    if (T == W_Q6_K) {
+                        wsc[oi][n] = (int) (signed char) bk[192u + n];
+                        if (n == 0u)
+                            wdd[oi] = make_float2(h2f(bk + 208), 0.0f);
+                    } else if (n < 8u) {
+                        unsigned sc, mn;
+                        kscale_i(bk, n, &sc, &mn);
+                        wsc[oi][n] = (int) sc;
+                        wmn[oi][n] = (int) mn;
+                        if (n == 0u)
+                            wdd[oi] = make_float2(h2f(bk), h2f(bk + 2));
+                    }
+                }
+            }
+        }
+        /* x as 16-byte vectors, with the sum of each 16 (the min term). */
+        for (unsigned v = t; v < MQ_M * (MQ_K / 16u); v += MQ_T) {
+            const unsigned ri = v / (MQ_K / 16u), kk = 16u * (v % (MQ_K / 16u));
+            uint4          val = make_uint4(0u, 0u, 0u, 0u);
+            if (r0 + ri < m)
+                val = *(const uint4 *) (qx + (r0 + ri) * n_in + 32u * c0 + kk);
+            *(uint4 *) &xs[ri][kk] = val;
+            if (MIN) {
+                int s4 = __dp4a((int) val.x, 0x01010101, 0);
+                s4     = __dp4a((int) val.y, 0x01010101, s4);
+                s4     = __dp4a((int) val.z, 0x01010101, s4);
+                xsum[ri][2u * cs + kk / 16u] = __dp4a((int) val.w, 0x01010101, s4);
+            }
+        }
+        /* w: 4 parts of 8 per (output, chunk); neighbouring threads take
+         * neighbouring parts of one chunk. */
+        for (unsigned v = t; v < MQ_N * (MQ_K / 8u); v += MQ_T) {
+            const unsigned oi = v / (MQ_K / 8u), ch = (v / 4u) % MQ_CH, k = v % 4u;
+            int            w0 = 0, w1 = 0;
+            float          sc = 0.0f, mn = 0.0f;
+            if (o0 + oi < n_out)
+                wq8<T>(w + (o0 + oi) * row_bytes, c0 + ch, k, &w0, &w1, &sc, &mn);
+            *(int2 *) &ws[oi][32u * ch + 8u * k] = make_int2(w0, w1);
+            if (!KQ && k == 0u)
+                wf[oi][ch] = sc;
+        }
+        __syncthreads();
+#pragma unroll 1
+        for (unsigned gi = 0; gi < MQ_K / SG; gi++) {
+            const unsigned h0 = gi * (SG / 16u), ch = h0 / 2u;
+            /* the scale index in the superblock: Q6_K per 16, else per 32 */
+            const unsigned ns = T == W_Q6_K ? 2u * cs + h0 : cs + ch;
+            int            b[SG / 16u][MQ_TJ];
+            int            isc[MQ_TJ][2];
+            float          fsc[MQ_TJ][2];
+#pragma unroll
+            for (unsigned hh = 0; hh < SG / 16u; hh++)
+#pragma unroll
+                for (int j = 0; j < MQ_TJ; j++)
+                    b[hh][j] = *(const int *) &ws[wo + 8u * j + g][16u * (h0 + hh) + 4u * q4];
+#pragma unroll
+            for (int j = 0; j < MQ_TJ; j++)
+#pragma unroll
+                for (int e = 0; e < 2; e++) {
+                    const unsigned o = wo + 8u * j + 2u * q4 + e;
+                    isc[j][e]        = KQ ? wsc[o][ns] : 0;
+                    fsc[j][e]        = KQ ? 0.0f : wf[o][ch];
+                }
+#pragma unroll
+            for (int i = 0; i < MQ_TI; i++) {
+                const unsigned row = wr + 8u * i + g;
+                int            c[MQ_TJ][2];
+#pragma unroll
+                for (int j = 0; j < MQ_TJ; j++)
+                    c[j][0] = c[j][1] = 0;
+#pragma unroll
+                for (unsigned hh = 0; hh < SG / 16u; hh++) {
+                    const int a = *(const int *) &xs[row][16u * (h0 + hh) + 4u * q4];
+#pragma unroll
+                    for (int j = 0; j < MQ_TJ; j++)
+                        mma8816(c[j][0], c[j][1], a, b[hh][j]);
+                }
+#pragma unroll
+                for (int j = 0; j < MQ_TJ; j++)
+#pragma unroll
+                    for (int e = 0; e < 2; e++) {
+                        if (KQ)
+                            si[i][j][e] += isc[j][e] * c[j][e];
+                        else
+                            acc[i][j][e] += xd[row][ch] * fsc[j][e] * i2f_fast(c[j][e]);
+                    }
+            }
+        }
+        if (KQ && (c0 + MQ_CH) % 8u == 0u) { /* the superblock is done: into f32 */
+#pragma unroll
+            for (int i = 0; i < MQ_TI; i++) {
+                const unsigned row = wr + 8u * i + g;
+                const float    d   = xdx[row];
+                /* MIN: sum_j m_j * xsum_j here, once per superblock, keeps
+                 * a second accumulator array out of the registers. */
+                int xs[8];
+#pragma unroll
+                for (int q = 0; q < 8; q++)
+                    xs[q] = MIN ? xsum[row][2 * q] + xsum[row][2 * q + 1] : 0;
+#pragma unroll
+                for (int j = 0; j < MQ_TJ; j++)
+#pragma unroll
+                    for (int e = 0; e < 2; e++) {
+                        const unsigned o = wo + 8u * j + 2u * q4 + e;
+                        float          v = wdd[o].x * (float) si[i][j][e];
+                        if (MIN) {
+                            int mn = 0;
+#pragma unroll
+                            for (int q = 0; q < 8; q++)
+                                mn += wmn[o][q] * xs[q];
+                            v -= wdd[o].y * (float) mn;
+                        }
+                        acc[i][j][e] += d * v;
+                        si[i][j][e] = 0;
+                    }
+            }
+        }
+        __syncthreads();
+    }
+    for (int i = 0; i < MQ_TI; i++)
+        for (int j = 0; j < MQ_TJ; j++)
+            for (int e = 0; e < 2; e++) {
+                const u64 r = r0 + wr + 8u * i + g, o = o0 + wo + 8u * j + 2u * q4 + e;
+                if (r < m && o < n_out)
+                    y[r * y_stride + o] = acc[i][j][e];
+            }
+}
+
 #define GEMVQ_KERNEL(name, T)                                                                  \
     extern "C" __global__ void __launch_bounds__(LIN_WARPS * 32)                               \
             geist_gemvq_##name(const signed char *qx, const float *dx, const u8 *w, float *y,  \
@@ -505,6 +770,11 @@ __device__ void gemvq_row_body(const signed char *__restrict__ qx, const float *
             geist_gemvq1_##name(const signed char *qx, const float *dx, const u8 *w, float *y, \
                                 u64 n_in, u64 n_out, u64 m, u64 row_bytes, u64 y_stride) {     \
         gemvq_row_body<T>(qx, dx, w, y, n_in, n_out, row_bytes);                               \
+    }                                                                                         \
+    extern "C" __global__ void __launch_bounds__(MQ_T, MQ_MINB)                                \
+            geist_mmq_##name(const signed char *qx, const float *dx, const u8 *w, float *y,    \
+                             u64 n_in, u64 n_out, u64 m, u64 row_bytes, u64 y_stride) {        \
+        mmq_body<T>(qx, dx, w, y, n_in, n_out, m, row_bytes, y_stride);                        \
     }
 
 GEMVQ_KERNEL(q8_0, W_Q8_0)
