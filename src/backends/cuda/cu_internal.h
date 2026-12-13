@@ -156,6 +156,10 @@ struct cu_state {
     CUfunction k_add_f32, k_mul_f32, k_scale_f32, k_add_bias_f32, k_silu_f32, k_gelu_tanh_f32,
             k_rmsnorm_f32, k_rope_f32, k_attention, k_argmax_f32;
     CUfunction        k_linear[CU_W_COUNT];
+    CUfunction        k_gemm[CU_W_COUNT];
+    CUfunction        k_gemvq[CU_W_COUNT];  /* int8 decode GEMV; 0 for F32/F16 */
+    CUfunction        k_gemvq1[CU_W_COUNT]; /* the same for m == 1, GQ_WARPS warps a row */
+    CUfunction        k_quant_q8;
     struct cu_pinned *pinned;
     size_t            n_pinned, cap_pinned;
     struct cu_weight *weights;
@@ -164,6 +168,8 @@ struct cu_state {
      * index, grown on demand, freed at destroy. */
     CUdeviceptr stage;
     size_t      stage_bytes;
+    CUdeviceptr q8; /* int8 activations + scales for k_gemvq */
+    size_t      q8_bytes;
     CUdeviceptr argmax_out;
     int         cc_major, cc_minor;
     char        name[CU_NAME_MAX];

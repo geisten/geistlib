@@ -107,6 +107,9 @@ static void cu_destroy_state(struct geist_backend *be, struct cu_state *st) {
         for (size_t i = 0; i < st->n_weights; i++) {
             (void) st->fn.MemFree(st->weights[i].dev);
         }
+        if (st->q8 != 0) {
+            (void) st->fn.MemFree(st->q8);
+        }
         if (st->stage != 0) {
             (void) st->fn.MemFree(st->stage);
         }
@@ -175,13 +178,34 @@ static void cu_destroy_state(struct geist_backend *be, struct cu_state *st) {
             {&st->k_attention, st->ops_mod, "geist_attention"},
             {&st->k_argmax_f32, st->ops_mod, "geist_argmax_f32"},
             {&st->k_linear[CU_W_F32], st->lin_mod, "geist_linear_f32"},
+            {&st->k_gemm[CU_W_F32], st->lin_mod, "geist_gemm_f32"},
             {&st->k_linear[CU_W_F16], st->lin_mod, "geist_linear_f16"},
+            {&st->k_gemm[CU_W_F16], st->lin_mod, "geist_gemm_f16"},
             {&st->k_linear[CU_W_Q8_0], st->lin_mod, "geist_linear_q8_0"},
+            {&st->k_gemm[CU_W_Q8_0], st->lin_mod, "geist_gemm_q8_0"},
             {&st->k_linear[CU_W_Q4_0], st->lin_mod, "geist_linear_q4_0"},
+            {&st->k_gemm[CU_W_Q4_0], st->lin_mod, "geist_gemm_q4_0"},
             {&st->k_linear[CU_W_Q5_0], st->lin_mod, "geist_linear_q5_0"},
+            {&st->k_gemm[CU_W_Q5_0], st->lin_mod, "geist_gemm_q5_0"},
             {&st->k_linear[CU_W_Q4_K], st->lin_mod, "geist_linear_q4_K"},
+            {&st->k_gemm[CU_W_Q4_K], st->lin_mod, "geist_gemm_q4_K"},
             {&st->k_linear[CU_W_Q5_K], st->lin_mod, "geist_linear_q5_K"},
+            {&st->k_gemm[CU_W_Q5_K], st->lin_mod, "geist_gemm_q5_K"},
             {&st->k_linear[CU_W_Q6_K], st->lin_mod, "geist_linear_q6_K"},
+            {&st->k_gemm[CU_W_Q6_K], st->lin_mod, "geist_gemm_q6_K"},
+            {&st->k_quant_q8, st->lin_mod, "geist_quant_q8"},
+            {&st->k_gemvq[CU_W_Q8_0], st->lin_mod, "geist_gemvq_q8_0"},
+            {&st->k_gemvq1[CU_W_Q8_0], st->lin_mod, "geist_gemvq1_q8_0"},
+            {&st->k_gemvq[CU_W_Q4_0], st->lin_mod, "geist_gemvq_q4_0"},
+            {&st->k_gemvq1[CU_W_Q4_0], st->lin_mod, "geist_gemvq1_q4_0"},
+            {&st->k_gemvq[CU_W_Q5_0], st->lin_mod, "geist_gemvq_q5_0"},
+            {&st->k_gemvq1[CU_W_Q5_0], st->lin_mod, "geist_gemvq1_q5_0"},
+            {&st->k_gemvq[CU_W_Q4_K], st->lin_mod, "geist_gemvq_q4_K"},
+            {&st->k_gemvq1[CU_W_Q4_K], st->lin_mod, "geist_gemvq1_q4_K"},
+            {&st->k_gemvq[CU_W_Q5_K], st->lin_mod, "geist_gemvq_q5_K"},
+            {&st->k_gemvq1[CU_W_Q5_K], st->lin_mod, "geist_gemvq1_q5_K"},
+            {&st->k_gemvq[CU_W_Q6_K], st->lin_mod, "geist_gemvq_q6_K"},
+            {&st->k_gemvq1[CU_W_Q6_K], st->lin_mod, "geist_gemvq1_q6_K"},
     };
     for (size_t i = 0; i < sizeof k / sizeof k[0] && s == GEIST_OK; i++) {
         s = cu_call(be, st, st->fn.ModuleGetFunction(k[i].fn, k[i].mod, k[i].name), k[i].name);
@@ -578,6 +602,8 @@ constexpr unsigned int CU_ATTN_BLOCK = 128; /* attention: threads per (row, head
 constexpr size_t       CU_ATTN_DPT   = 4;   /* ops.cu ATTN_DPT */
 constexpr unsigned int CU_LIN_WARPS  = 4;   /* linear.cu LIN_WARPS */
 constexpr unsigned int CU_LIN_ROWS   = 8;   /* linear.cu LIN_ROWS */
+constexpr size_t       CU_GEMM_TILE  = 64;  /* linear.cu GM = GN */
+constexpr unsigned int CU_GQ_WARPS   = 2;   /* linear.cu GQ_WARPS */
 constexpr unsigned int CU_GRID_MAX_X = 0x7fffffffu;
 constexpr unsigned int CU_GRID_MAX_Y = 0xffffu;
 
@@ -916,6 +942,66 @@ cu_wtype_of(uint16_t dtype, enum cu_wtype *type, size_t *block_elems, size_t *bl
     return nullptr;
 }
 
+/* int8 scratch of at least `bytes` for the decode GEMV's activations. */
+[[nodiscard]] static enum geist_status cu_q8_reserve(struct cu_state *st, size_t bytes) {
+    if (st->q8_bytes >= bytes) {
+        return GEIST_OK;
+    }
+    if (st->q8 != 0) {
+        (void) st->fn.MemFree(st->q8);
+        st->q8       = 0;
+        st->q8_bytes = 0;
+    }
+    const enum geist_status s =
+            cu_call(st->backend, st, st->fn.MemAlloc(&st->q8, bytes), "cuMemAlloc(q8)");
+    if (s == GEIST_OK) {
+        st->q8_bytes = bytes;
+    }
+    return s;
+}
+
+/* Decode y = x W^T: x to int8 (one scale per 32), then dp4a per lane. */
+[[nodiscard]] static enum geist_status cu_gemvq(struct cu_state        *st,
+                                                const struct cu_weight *cw,
+                                                size_t                  n_in,
+                                                size_t                  n_out,
+                                                size_t                  m,
+                                                size_t                  x_stride,
+                                                size_t                  y_stride,
+                                                CUdeviceptr             x,
+                                                CUdeviceptr             w,
+                                                CUdeviceptr             y) {
+    const size_t      nc = n_in / 32;
+    size_t            qb = 0, db = 0, total = 0;
+    enum geist_status s = GEIST_E_OOM;
+    if (!ckd_mul(&qb, m, n_in) && !ckd_mul(&db, m * nc, sizeof(float)) &&
+        !ckd_add(&total, (qb + 15) / 16 * 16, db)) {
+        s = cu_q8_reserve(st, total);
+    }
+    if (s != GEIST_OK) {
+        return s;
+    }
+    CUdeviceptr        qx = st->q8, dx = st->q8 + (qb + 15) / 16 * 16;
+    unsigned long long qa[] = {n_in, m, x_stride};
+    void              *qp[] = {&x, &qx, &dx, &qa[0], &qa[1], &qa[2]};
+    s = cu_launch(st, st->k_quant_q8, (m * nc + 7) / 8, 1, 256, qp, "quant_q8");
+    if (s != GEIST_OK) {
+        return s;
+    }
+    unsigned long long a[] = {n_in, n_out, m, cw->row_bytes, y_stride};
+    void              *p[] = {&qx, &dx, &w, &y, &a[0], &a[1], &a[2], &a[3], &a[4]};
+    if (m == 1) {
+        return cu_launch(st, st->k_gemvq1[cw->type], n_out, 1, CU_GQ_WARPS * 32, p, "gemvq1");
+    }
+    return cu_launch(st,
+                     st->k_gemvq[cw->type],
+                     (n_out + CU_LIN_WARPS - 1) / CU_LIN_WARPS,
+                     1,
+                     CU_LIN_WARPS * 32,
+                     p,
+                     "gemvq");
+}
+
 /* y = x W^T for m rows on device addresses. */
 [[nodiscard]] static enum geist_status cu_linear_dev(struct cu_state        *st,
                                                      const struct cu_weight *cw,
@@ -929,10 +1015,23 @@ cu_wtype_of(uint16_t dtype, enum cu_wtype *type, size_t *block_elems, size_t *bl
     CUdeviceptr        w        = cw->dev;
     unsigned long long a[]      = {n_in, n_out, m, cw->row_bytes, x_stride, y_stride};
     void              *params[] = {&x, &w, &y, &a[0], &a[1], &a[2], &a[3], &a[4], &a[5]};
+    if (m <= CU_LIN_ROWS && st->k_gemvq[cw->type] != nullptr && n_in % 32 == 0 &&
+        !geist_env_flag("GEIST_CUDA_F32_GEMV", false)) {
+        return cu_gemvq(st, cw, n_in, n_out, m, x_stride, y_stride, x, w, y);
+    }
+    if (m > CU_LIN_ROWS) {
+        return cu_launch(st,
+                         st->k_gemm[cw->type],
+                         (n_out + CU_GEMM_TILE - 1) / CU_GEMM_TILE,
+                         (m + CU_GEMM_TILE - 1) / CU_GEMM_TILE,
+                         128,
+                         params,
+                         "gemm");
+    }
     return cu_launch(st,
                      st->k_linear[cw->type],
                      (n_out + CU_LIN_WARPS - 1) / CU_LIN_WARPS,
-                     (m + CU_LIN_ROWS - 1) / CU_LIN_ROWS,
+                     1,
                      CU_LIN_WARPS * 32,
                      params,
                      "linear");
@@ -1096,7 +1195,9 @@ cu_weight_slot(struct geist_backend *be, struct cu_state *st, const void *raw) {
     }
     slot->type      = type;
     slot->row_bytes = row_bytes;
-    s               = cu_call(be, st, st->fn.MemAlloc(&slot->dev, bytes), "cuMemAlloc(weight)");
+    /* +16: the GEMV reads 2-aligned blocks (Q6_K, Q8_0, ...) as aligned
+     * words and may touch up to 3 bytes past the last one. */
+    s = cu_call(be, st, st->fn.MemAlloc(&slot->dev, bytes + 16), "cuMemAlloc(weight)");
     if (s == GEIST_OK) {
         s = cu_call(be, st, st->fn.MemcpyHtoD(slot->dev, w->raw, bytes), "cuMemcpyHtoD(weight)");
     }

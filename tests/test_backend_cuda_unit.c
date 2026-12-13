@@ -583,10 +583,15 @@ static void test_linear(enum geist_dtype dtype, const char *name) {
     check(v->resolve_weight(g_be, &w) == GEIST_OK && w.linear_mN != nullptr, "resolve_weight");
     struct geist_buffer *bx = f32_buf(g_be, m * n_in, x), *by = f32_buf(g_be, m * n_out, nullptr);
     float               *got = malloc(m * n_out * sizeof(float));
-    for (size_t pass = 0; pass < 3; pass++) {
-        const size_t mm = pass == 0 ? 1 : m;
-        bool         ok = true;
-        if (pass < 2) { /* fused->linear_t on device views */
+    /* Tolerances by path (#625 phase 2b): F32/F16 at m <= 8 stay in f32;
+     * the quantized types at m <= 8 quantize x to int8 (one scale per 32,
+     * as cpu_x86 does per 256); m > 8 runs the f16 tensor-core GEMM. */
+    const bool quant = dtype != GEIST_DTYPE_F32 && dtype != GEIST_DTYPE_F16;
+    for (size_t pass = 0; pass < 4; pass++) {
+        const size_t mm  = pass == 0 ? 1 : pass == 1 ? 4 : m;
+        const double tol = mm > 8 ? 5e-4 : quant ? 2e-3 : 1e-5;
+        bool         ok  = true;
+        if (pass < 3) { /* fused->linear_t on device views */
             struct geist_tensor tx = geist_test_tensor_f32(bx, 2, (int64_t) mm, (int64_t) n_in, 0);
             struct geist_tensor ty = geist_test_tensor_f32(by, 2, (int64_t) mm, (int64_t) n_out, 0);
             ok = fused->linear_t(g_be, &tx, &w, &tx, mm, &ty) == GEIST_OK &&
@@ -602,9 +607,9 @@ static void test_linear(enum geist_dtype dtype, const char *name) {
         printf("  linear %-5s m=%-2zu %-10s err %.2e\n",
                name,
                mm,
-               pass < 2 ? "linear_t" : "staged",
+               pass < 3 ? "linear_t" : "staged",
                e);
-        check(ok && e <= 1e-5, name);
+        check(ok && e <= tol, name);
     }
     v->buffer_destroy(g_be, bx);
     v->buffer_destroy(g_be, by);
