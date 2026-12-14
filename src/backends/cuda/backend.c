@@ -156,6 +156,11 @@ static void cu_destroy_state(struct geist_backend *be, struct cu_state *st) {
 }
 
 /* The modules and every kernel the backend launches. */
+/* ops.cu fa_body's dynamic shared memory: FA_Q + FA_K rows of D + 4. */
+static size_t cu_fa_shared(size_t d) {
+    return (64 + 32) * (d + 4) * sizeof(float);
+}
+
 [[nodiscard]] static enum geist_status cu_load_kernels(struct geist_backend *be,
                                                        struct cu_state      *st) {
     enum geist_status s = cu_module(be, st, ew_ptx, "ew", &st->ew_mod);
@@ -175,13 +180,15 @@ static void cu_destroy_state(struct geist_backend *be, struct cu_state *st) {
             {&st->k_scale_f32, st->ops_mod, "geist_scale_f32"},
             {&st->k_add_bias_f32, st->ops_mod, "geist_add_bias_f32"},
             {&st->k_silu_f32, st->ops_mod, "geist_silu_f32"},
+            {&st->k_silu_mul_f32, st->ops_mod, "geist_silu_mul_f32"},
             {&st->k_gelu_tanh_f32, st->ops_mod, "geist_gelu_tanh_f32"},
             {&st->k_rmsnorm_f32, st->ops_mod, "geist_rmsnorm_f32"},
             {&st->k_rope_f32, st->ops_mod, "geist_rope_f32"},
             {&st->k_attention, st->ops_mod, "geist_attention"},
             {&st->k_attn_combine, st->ops_mod, "geist_attention_combine"},
-            {&st->k_attn_fa2, st->ops_mod, "geist_attention_fa2"},
-            {&st->k_attn_fa4, st->ops_mod, "geist_attention_fa4"},
+            {&st->k_rmsnorm_rows, st->ops_mod, "geist_rmsnorm_rows_f32"},
+            {&st->k_attn_fa64, st->ops_mod, "geist_attention_fa64"},
+            {&st->k_attn_fa128, st->ops_mod, "geist_attention_fa128"},
             {&st->k_argmax_f32, st->ops_mod, "geist_argmax_f32"},
             {&st->k_linear[CU_W_F32], st->lin_mod, "geist_linear_f32"},
             {&st->k_gemm[CU_W_F32], st->lin_mod, "geist_gemm_f32"},
@@ -230,6 +237,15 @@ static void cu_destroy_state(struct geist_backend *be, struct cu_state *st) {
     };
     for (size_t i = 0; i < sizeof k / sizeof k[0] && s == GEIST_OK; i++) {
         s = cu_call(be, st, st->fn.ModuleGetFunction(k[i].fn, k[i].mod, k[i].name), k[i].name);
+    }
+    /* The tiled attention's shared memory is past the 48 KB default. */
+    if (s == GEIST_OK) {
+        s = cu_call(be,
+                    st,
+                    st->fn.FuncSetAttribute(st->k_attn_fa128,
+                                            CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                                            (int) cu_fa_shared(128)),
+                    "cuFuncSetAttribute(attention_fa128)");
     }
     return s;
 }
@@ -667,13 +683,14 @@ static void cu_buffer_unmap(struct geist_buffer *buf) {
 /* ---- Launches ----------------------------------------------------------- */
 
 constexpr unsigned int CU_ROW_BLOCK       = 256; /* rmsnorm: threads per row */
+constexpr size_t       CU_ROW_SHORT       = 256; /* rmsnorm: a warp per row up to here (qk-norm) */
 constexpr unsigned int CU_ATTN_BLOCK      = 128; /* attention: threads per (row, head) */
 constexpr size_t       CU_ATTN_DPT        = 4;   /* ops.cu ATTN_DPT */
 constexpr size_t       CU_ATTN_CHUNK      = 64;  /* split attention: keys per block, at least */
 constexpr size_t       CU_ATTN_SPLIT_MAX  = 64;  /* split attention: blocks per (row, head) */
 constexpr size_t       CU_ATTN_SPLIT_ROWS = 136; /* split below this many (row, head) blocks */
-constexpr size_t       CU_FA_ROWS         = 32;  /* ops.cu FA_Q */
-constexpr unsigned int CU_FA_THREADS      = 256; /* ops.cu FA_T */
+constexpr size_t       CU_FA_ROWS         = 64;  /* ops.cu FA_Q */
+constexpr unsigned int CU_FA_THREADS      = 256; /* ops.cu fa_body: 16 x 16 */
 constexpr size_t       CU_FA_MIN_ROWS     = 16;  /* tiled attention from this many rows */
 constexpr unsigned int CU_LIN_WARPS       = 4;   /* linear.cu LIN_WARPS */
 constexpr unsigned int CU_LIN_ROWS        = 8;   /* linear.cu LIN_ROWS */
@@ -689,13 +706,14 @@ constexpr unsigned int CU_GRID_MAX_Y      = 0xffffu;
 
 /* Launch fn on a gx x gy grid of bx threads and wait for it.
  * ponytail: a sync per launch (see the file comment). */
-[[nodiscard]] static enum geist_status cu_launch(struct cu_state *st,
-                                                 CUfunction       fn,
-                                                 size_t           gx,
-                                                 size_t           gy,
-                                                 unsigned int     bx,
-                                                 void            *params[static 1],
-                                                 const char      *what) {
+[[nodiscard]] static enum geist_status cu_launch_shm(struct cu_state *st,
+                                                     CUfunction       fn,
+                                                     size_t           gx,
+                                                     size_t           gy,
+                                                     unsigned int     bx,
+                                                     unsigned int     shared_bytes,
+                                                     void            *params[static 1],
+                                                     const char      *what) {
     if (gx == 0 || gy == 0 || gx > CU_GRID_MAX_X || gy > CU_GRID_MAX_Y) {
         geist_backend_set_error(
                 st->backend, GEIST_E_INVALID_ARG, "cuda: %s: grid out of range", what);
@@ -712,7 +730,7 @@ constexpr unsigned int CU_GRID_MAX_Y      = 0xffffu;
                                         bx,
                                         1,
                                         1,
-                                        0,
+                                        shared_bytes,
                                         nullptr,
                                         params,
                                         nullptr),
@@ -723,6 +741,16 @@ constexpr unsigned int CU_GRID_MAX_Y      = 0xffffu;
     }
     st->pending = s == GEIST_OK && !st->sync_each;
     return s;
+}
+
+[[nodiscard]] static enum geist_status cu_launch(struct cu_state *st,
+                                                 CUfunction       fn,
+                                                 size_t           gx,
+                                                 size_t           gy,
+                                                 unsigned int     bx,
+                                                 void            *params[static 1],
+                                                 const char      *what) {
+    return cu_launch_shm(st, fn, gx, gy, bx, 0, params, what);
 }
 
 /* A 1-D grid-stride kernel over n elements. */
@@ -884,10 +912,14 @@ cu_gelu_tanh(struct geist_backend *be, const struct geist_tensor *x, struct geis
         (size_t) x->shape[x->ndim - 1] != nw || nx % nw != 0) {
         return cu_bad(be, "rmsnorm");
     }
-    unsigned long long feat     = nw;
-    void              *params[] = {&px, &pw, &py, &feat, &eps};
-    struct cu_state   *st       = be->state;
-    return cu_launch(st, st->k_rmsnorm_f32, nx / nw, 1, CU_ROW_BLOCK, params, "rmsnorm");
+    unsigned long long feat = nw, rows = nx / nw;
+    struct cu_state   *st = be->state;
+    if (feat <= CU_ROW_SHORT) { /* a warp per row */
+        void *rp[] = {&px, &pw, &py, &feat, &eps, &rows};
+        return cu_launch(st, st->k_rmsnorm_rows, (rows + 7) / 8, 1, 256, rp, "rmsnorm");
+    }
+    void *params[] = {&px, &pw, &py, &feat, &eps};
+    return cu_launch(st, st->k_rmsnorm_f32, rows, 1, CU_ROW_BLOCK, params, "rmsnorm");
 }
 
 /* x [seq, heads, head_dim] in place; cos/sin [seq, n_rot] (rope_apply). */
@@ -960,20 +992,21 @@ cu_gelu_tanh(struct geist_backend *be, const struct geist_tensor *x, struct geis
         n_split = n_split < CU_ATTN_SPLIT_MAX ? n_split : CU_ATTN_SPLIT_MAX;
         chunk   = (n_kv + n_split - 1) / n_split;
     }
-    /* Prefill rows with head_dim 64 or 128: the tiled kernel, 32 rows of a
+    /* Prefill rows with head_dim 64 or 128: the tiled kernel, 64 rows of a
      * head per block sharing each key tile (GEIST_CUDA_FA=0: per row). */
     if (n_split == 1 && n_q >= CU_FA_MIN_ROWS && (d == 64 || d == 128) &&
         geist_env_flag("GEIST_CUDA_FA", true)) {
         unsigned long long fa[] = {n_q, n_kv, q_offset, hq, hkv, sliding_window};
         int                f16v = f16 ? 1 : 0;
         void *fp[] = {&pq, &pk, &pv, &po, &fa[0], &fa[1], &fa[2], &fa[3], &fa[4], &fa[5], &f16v};
-        return cu_launch(st,
-                         d == 64 ? st->k_attn_fa2 : st->k_attn_fa4,
-                         (n_q + CU_FA_ROWS - 1) / CU_FA_ROWS,
-                         hq,
-                         CU_FA_THREADS,
-                         fp,
-                         "attention_fa");
+        return cu_launch_shm(st,
+                             d == 64 ? st->k_attn_fa64 : st->k_attn_fa128,
+                             (n_q + CU_FA_ROWS - 1) / CU_FA_ROWS,
+                             hq,
+                             CU_FA_THREADS,
+                             (unsigned int) cu_fa_shared(d),
+                             fp,
+                             "attention_fa");
     }
     CUdeviceptr part = 0;
     if (n_split > 1) {
@@ -1112,7 +1145,8 @@ cu_wtype_of(uint16_t dtype, enum cu_wtype *type, size_t *block_elems, size_t *bl
     CUdeviceptr        qx = st->q8, dx = st->q8 + (qb + 15) / 16 * 16;
     unsigned long long qa[] = {n_in, m, x_stride};
     void              *qp[] = {&x, &qx, &dx, &qa[0], &qa[1], &qa[2]};
-    s = cu_launch(st, st->k_quant_q8, (m * nc + 7) / 8, 1, 256, qp, "quant_q8");
+    s = st->q8_reuse ? GEIST_OK
+                     : cu_launch(st, st->k_quant_q8, (m * nc + 7) / 8, 1, 256, qp, "quant_q8");
     if (s != GEIST_OK) {
         return s;
     }
@@ -1155,7 +1189,8 @@ cu_wtype_of(uint16_t dtype, enum cu_wtype *type, size_t *block_elems, size_t *bl
     CUdeviceptr        qx = st->q8, dx = st->q8 + (qb + 15) / 16 * 16;
     unsigned long long qa[] = {n_in, m, x_stride};
     void              *qp[] = {&x, &qx, &dx, &qa[0], &qa[1], &qa[2]};
-    s                       = cu_launch(st, st->k_quant_q8, (m * nb + 7) / 8, 1, 256, qp, "quant");
+    s = st->q8_reuse ? GEIST_OK
+                     : cu_launch(st, st->k_quant_q8, (m * nb + 7) / 8, 1, 256, qp, "quant");
     if (s != GEIST_OK) {
         return s;
     }
@@ -1270,6 +1305,89 @@ cu_wtype_of(uint16_t dtype, enum cu_wtype *type, size_t *block_elems, size_t *bl
         return GEIST_E_UNSUPPORTED; /* host-only views: the resolved kernels stage them */
     }
     return cu_linear_dev(st, cw, n_in, n_out, m, xs, ys, px, py);
+}
+
+/* y_i = x w_i^T for weights that all take int8 activations: x is
+ * quantized once (st->q8) and each product reuses it. Anything else
+ * returns GEIST_E_UNSUPPORTED before any work (the caller runs linear_t). */
+[[nodiscard]] static enum geist_status cu_linear_multi(struct geist_backend      *be,
+                                                       const struct geist_tensor *x,
+                                                       size_t                     n,
+                                                       const struct geist_weight *w[static n],
+                                                       size_t                     m,
+                                                       struct geist_tensor       *y[static n]) {
+    struct cu_state        *st = be->state;
+    const struct cu_weight *cw[3];
+    CUdeviceptr             py[3];
+    size_t                  ys[3], xs = 0;
+    if (n > 3 || w[0] == nullptr) {
+        return GEIST_E_UNSUPPORTED;
+    }
+    const size_t n_in = (size_t) w[0]->n_in;
+    const bool   mmq  = m > CU_LIN_ROWS;
+    CUdeviceptr  px   = cu_rows(m, n_in, x, &xs);
+    for (size_t i = 0; i < n; i++) {
+        cw[i] = w[i] != nullptr ? cu_weight_find(st, w[i]->raw) : nullptr;
+        py[i] = cw[i] != nullptr ? cu_rows(m, (size_t) w[i]->n_out, y[i], &ys[i]) : 0;
+        if (py[i] == 0 || px == 0 || (size_t) w[i]->n_in != n_in ||
+            st->k_gemvq[cw[i]->type] == nullptr) {
+            return GEIST_E_UNSUPPORTED;
+        }
+    }
+    if (n_in % 32 != 0 || geist_env_flag("GEIST_CUDA_F32_GEMV", false) ||
+        (mmq && (n_in % 256 != 0 || !geist_env_flag("GEIST_CUDA_MMQ", true)))) {
+        return GEIST_E_UNSUPPORTED;
+    }
+    enum geist_status s = GEIST_OK;
+    for (size_t i = 0; i < n && s == GEIST_OK; i++) {
+        st->q8_reuse = i > 0;
+        s = cu_linear_dev(st, cw[i], n_in, (size_t) w[i]->n_out, m, xs, ys[i], px, py[i]);
+    }
+    st->q8_reuse = false;
+    return s;
+}
+
+[[nodiscard]] static enum geist_status cu_linear_t_pair(struct geist_backend      *be,
+                                                        const struct geist_tensor *x,
+                                                        const struct geist_weight *w0,
+                                                        const struct geist_tensor *t_w0,
+                                                        const struct geist_weight *w1,
+                                                        const struct geist_tensor *t_w1,
+                                                        size_t                     m,
+                                                        struct geist_tensor       *y0,
+                                                        struct geist_tensor       *y1) {
+    (void) t_w0;
+    (void) t_w1;
+    const struct geist_weight *w[] = {w0, w1};
+    struct geist_tensor       *y[] = {y0, y1};
+    return cu_linear_multi(be, x, 2, w, m, y);
+}
+
+[[nodiscard]] static enum geist_status cu_linear_t_triple(struct geist_backend      *be,
+                                                          const struct geist_tensor *x,
+                                                          const struct geist_weight *w0,
+                                                          const struct geist_tensor *t_w0,
+                                                          const struct geist_weight *w1,
+                                                          const struct geist_tensor *t_w1,
+                                                          const struct geist_weight *w2,
+                                                          const struct geist_tensor *t_w2,
+                                                          size_t                     m,
+                                                          struct geist_tensor       *y0,
+                                                          struct geist_tensor       *y1,
+                                                          struct geist_tensor       *y2) {
+    (void) t_w0;
+    (void) t_w1;
+    (void) t_w2;
+    const struct geist_weight *w[] = {w0, w1, w2};
+    struct geist_tensor       *y[] = {y0, y1, y2};
+    return cu_linear_multi(be, x, 3, w, m, y);
+}
+
+[[nodiscard]] static enum geist_status cu_silu_mul(struct geist_backend      *be,
+                                                   const struct geist_tensor *x,
+                                                   const struct geist_tensor *z,
+                                                   struct geist_tensor       *y) {
+    return cu_binary(be, ((struct cu_state *) be->state)->k_silu_mul_f32, x, z, y, "silu_mul");
 }
 
 /* VRAM of at least `bytes` for the staged kernels. */
@@ -1464,7 +1582,7 @@ cu_argmax_f32(struct geist_backend *be, const struct geist_tensor *logits, int32
  * arch's decomposition into the primitives. */
 static bool cu_fused_supported(struct geist_backend *be, const struct geist_fusion_query *q) {
     (void) be;
-    return q != nullptr && q->op == GEIST_FUSED_ARGMAX_F32;
+    return q != nullptr && (q->op == GEIST_FUSED_ARGMAX_F32 || q->op == GEIST_FUSED_SILU_MUL);
 }
 
 /* ---- Tables ------------------------------------------------------------- */
@@ -1495,9 +1613,12 @@ static const struct geist_backend_primitives cu_prims =
                             .add_bias  = cu_add_bias);
 
 static const struct geist_backend_fused cu_fused = {
-        .supported  = cu_fused_supported,
-        .linear_t   = cu_linear_t,
-        .argmax_f32 = cu_argmax_f32,
+        .supported       = cu_fused_supported,
+        .linear_t        = cu_linear_t,
+        .linear_t_pair   = cu_linear_t_pair,
+        .linear_t_triple = cu_linear_t_triple,
+        .silu_mul        = cu_silu_mul,
+        .argmax_f32      = cu_argmax_f32,
 };
 
 /* Weights: matrices are copied to VRAM by resolve_weight straight from the

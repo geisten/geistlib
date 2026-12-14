@@ -41,6 +41,7 @@ constexpr unsigned int CU_MEMHOSTALLOC_DEVICEMAP = 0x02;
 constexpr int          CU_ATTR_COMPUTE_MAJOR     = 75; /* ..._COMPUTE_CAPABILITY_MAJOR */
 constexpr int          CU_ATTR_COMPUTE_MINOR     = 76; /* ..._COMPUTE_CAPABILITY_MINOR */
 constexpr size_t       CU_NAME_MAX               = 128;
+constexpr int          CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES = 8;
 
 /* The driver entry points create() resolves (cu_load: symbol names in
  * CU_FNS). Every one is mandatory: a miss means a driver older than CUDA
@@ -68,6 +69,7 @@ struct cu_fns {
     CUresult (*ModuleLoadData)(CUmodule *mod, const void *image);
     CUresult (*ModuleGetFunction)(CUfunction *fn, CUmodule mod, const char *name);
     CUresult (*ModuleUnload)(CUmodule mod);
+    CUresult (*FuncSetAttribute)(CUfunction fn, int attrib, int value);
     CUresult (*LaunchKernel)(CUfunction   fn,
                              unsigned int gx,
                              unsigned int gy,
@@ -106,6 +108,7 @@ struct cu_fns {
     X(ModuleLoadData, "cuModuleLoadData")                      \
     X(ModuleGetFunction, "cuModuleGetFunction")                \
     X(ModuleUnload, "cuModuleUnload")                          \
+    X(FuncSetAttribute, "cuFuncSetAttribute")                  \
     X(LaunchKernel, "cuLaunchKernel")                          \
     X(GetErrorString, "cuGetErrorString")
 
@@ -152,15 +155,16 @@ struct cu_state {
     CUcontext             ctx; /* the device's primary context, retained */
     bool                  ctx_retained;
     bool                  scratch_device; /* GEIST_CUDA_SCRATCH_DEVICE, default on */
+    bool                  q8_reuse;       /* st->q8 already holds this x (cu_linear_multi) */
     bool                  sync_each;      /* GEIST_CUDA_SYNC: wait after every launch (debug) */
     bool                  pending;        /* launches since the last wait */
     bool                  managed; /* GEIST_CUDA_MANAGED: host-visible = unified, default on */
     CUmodule              ew_mod;  /* kernels/ew.cu */
     CUmodule              ops_mod; /* kernels/ops.cu */
     CUmodule              lin_mod; /* kernels/linear.cu */
-    CUfunction k_add_f32, k_mul_f32, k_scale_f32, k_add_bias_f32, k_silu_f32, k_gelu_tanh_f32,
-            k_rmsnorm_f32, k_rope_f32, k_attention, k_argmax_f32, k_attn_combine, k_attn_fa2,
-            k_attn_fa4;
+    CUfunction k_add_f32, k_mul_f32, k_scale_f32, k_add_bias_f32, k_silu_f32, k_silu_mul_f32,
+            k_gelu_tanh_f32, k_rmsnorm_f32, k_rope_f32, k_attention, k_argmax_f32, k_attn_combine,
+            k_attn_fa64, k_attn_fa128, k_rmsnorm_rows;
     CUfunction        k_linear[CU_W_COUNT];
     CUfunction        k_gemm[CU_W_COUNT];
     CUfunction        k_gemvq[CU_W_COUNT];  /* int8 decode GEMV; 0 for F32/F16 */
