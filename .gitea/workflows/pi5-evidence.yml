@@ -1,0 +1,71 @@
+# Manual replay of the archived Tiny-Mamba-2 experiment in issue #633.
+# The workflow accepts no caller-supplied code, URLs, refs or model inputs.
+name: Pi 5 Tiny-Mamba-2 evidence replay
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: read
+
+concurrency:
+  group: pi5
+  cancel-in-progress: false
+
+jobs:
+  evidence:
+    if: github.ref == 'refs/heads/main'
+    runs-on: pi5
+    timeout-minutes: 35
+    steps:
+      - name: Fetch and authenticate the frozen archive
+        id: fetch
+        env:
+          GITEA_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          job=$(mktemp -d "$RUNNER_TEMP/pi-evidence.XXXXXXXX")
+          echo "EVIDENCE_DIR=$job" >> "$GITHUB_ENV"
+          echo "results=$job/results" >> "$GITHUB_OUTPUT"
+          cd "$job"
+          get() {
+            printf 'Authorization: token %s\n' "$GITEA_TOKEN" |
+              curl --header @- -fsS --retry 2 --max-time 90 --output "$2" "$1"
+          }
+          get https://git.geisten.net/api/v1/repos/geisten/geistlib/issues/633/assets/32 asset.json
+          url=$(python3 -c 'import json; print(json.load(open("asset.json"))["browser_download_url"])')
+          [[ "$url" =~ ^https://git\.geisten\.net/attachments/[a-fA-F0-9-]+$ ]]
+          get "$url" pi-bundle.tar.gz
+          echo 'b4bbd94551b61718e475ceee1e934c613fd22695a3cacda0a8c14fc0bb6e68c8  pi-bundle.tar.gz' | sha256sum -c -
+      - name: Replay 72 new pairs and 234 regression pairs under the board lock
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$EVIDENCE_DIR"
+          mkdir bundle results
+          tar --no-same-owner -xzf pi-bundle.tar.gz -C bundle
+          python3 -m venv env
+          # Local tokenizer files only. No hub client or training dependencies.
+          echo 'tokenizers==0.23.3 --hash=sha256:ec82e80e65a862275b97c3d90b7a523df8d9519ee48aeb4e9625b2cc909274e0' > requirements.txt
+          env/bin/python -m pip --disable-pip-version-check install --only-binary=:all: --no-deps --require-hashes -r requirements.txt
+          export PATH="$EVIDENCE_DIR/env/bin:$PATH"
+          {
+            tr -d '\000' < /proc/device-tree/model
+            echo
+            uname -m
+            clang --version
+            python3 -c 'import tokenizers,sys; print(sys.version, tokenizers.__version__)'
+            sha256sum pi-bundle.tar.gz
+          } | tee results/platform.txt
+          bash bundle/evidence_pi.sh | tee results/measurement.txt
+          cp bundle/run/{SHA256SUMS.pi,summary.json,answers.json,*-replay.json} results/
+          cd results
+          sha256sum -c SHA256SUMS.pi
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: pi5-evidence-${{ github.run_id }}
+          path: ${{ steps.fetch.outputs.results }}/
+          if-no-files-found: error
+          retention-days: 14
