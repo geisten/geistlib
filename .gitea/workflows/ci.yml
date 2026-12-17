@@ -1201,7 +1201,8 @@ jobs:
     needs: changes
     if: needs.changes.outputs.code == 'true' && needs.changes.outputs.full == 'true'
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 20
+    # ~8 min build + ~11.5 min tests: 20 min cut it off twice (#631).
+    timeout-minutes: 30
     env:
       CCACHE_DIR: ${{ github.workspace }}/.ccache
       CCACHE_MAXSIZE: 500M
