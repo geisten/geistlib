@@ -1,0 +1,149 @@
+# Frozen manual experiment for #639. No user-supplied code, paths or model inputs.
+name: Tiny-Mamba-2 Phase 3 validity loss comparison on M6
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: read
+
+concurrency:
+  group: macmini-m6
+  cancel-in-progress: false
+
+jobs:
+  train:
+    if: github.ref == 'refs/heads/main'
+    runs-on: macmini-m6
+    timeout-minutes: 45
+    steps:
+      - name: Fetch and verify the private TRAIN and DEV bundle
+        id: fetch
+        env:
+          GITEA_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          job=$(mktemp -d "$RUNNER_TEMP/validity.XXXXXXXX")
+          echo "TRAIN_DIR=$job" >> "$GITHUB_ENV"
+          echo "results=$job/results" >> "$GITHUB_OUTPUT"
+          cd "$job"
+          get() {
+            printf 'Authorization: token %s\n' "$GITEA_TOKEN" |
+              curl --header @- -fsS --retry 2 --max-time 120 --output "$2" "$1"
+          }
+          get https://git.geisten.net/api/v1/repos/geisten/geistlib/issues/639/assets/34 asset.json
+          url=$(/usr/bin/python3 -c 'import json; print(json.load(open("asset.json"))["browser_download_url"])')
+          [[ "$url" =~ ^https://git\.geisten\.net/attachments/[a-fA-F0-9-]+$ ]]
+          get "$url" train.tar.gz
+          echo '8cb6bf57de1138aacf949b9e18615c2cc1634831571475e1d7e68e11ef5aa6a0  train.tar.gz' | shasum -a 256 -c -
+          mkdir data results
+          tar -xzf train.tar.gz -C data
+          cd data
+          shasum -a 256 -c train.sha256
+          test ! -e input/test.json
+          test ! -e input/limits.json
+          echo '4afe85fc53c6c51b3e863175eba192a90f25d947a26d76a43c5082bf4076a303  base/checkpoint.pt' | shasum -a 256 -c -
+
+      - name: Prepare isolated arm64 Python and pinned binary wheels
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$TRAIN_DIR"
+          test "$(uname -m)" = arm64
+          test "$(sysctl -n hw.model)" = Mac18,5
+          # Fall back to the uv pin from tools/probes/mlx_vs_geist_models.json.
+          py=/opt/homebrew/opt/python@3.12/bin/python3.12
+          if [[ -x "$py" ]]; then
+            "$py" -m venv env
+          else
+            curl -fsSL --retry 2 --max-time 120 -o uv.tar.gz \
+              https://github.com/astral-sh/uv/releases/download/0.13.9/uv-aarch64-apple-darwin.tar.gz
+            echo '5aeca67f2283f75235de40d0bd9c0a5bbc5fce23b6d48b3bf9fa1b2db08382ca  uv.tar.gz' | shasum -a 256 -c -
+            tar -xzf uv.tar.gz uv-aarch64-apple-darwin/uv
+            export UV_PYTHON_INSTALL_DIR="$TRAIN_DIR/python" UV_CACHE_DIR="$TRAIN_DIR/cache"
+            uv=./uv-aarch64-apple-darwin/uv
+            "$uv" python install --no-bin 3.12
+            "$("$uv" python find --managed-python 3.12)" -m venv env
+          fi
+          # Only local tokenizer files are used. No hub client is needed.
+          cat > wheels.txt <<'WHEELS'
+          Jinja2==3.1.6 --hash=sha256:85ece4451f492d0c13c5dd7c13a64681a86afae63a5f347908daf103ce6d2f67
+          MarkupSafe==3.0.4 --hash=sha256:0930db9bdc62d22944e10b066448bb65dc9abe9112880c7cab8da54db4284d5f
+          filelock==4.7.0 --hash=sha256:4683ff145006a0a568ae9ebcacedab5b7c36974ff1852beb8d24eb543b68769b
+          fsspec==2026.9.0 --hash=sha256:8dd6e646e99ea382bd85f97a45e6b526a442d79423a7dc673f1e2756d05fcb5f
+          mpmath==1.3.0 --hash=sha256:a0b2b9fe80bbcd81a6647ff13108738cfb482d481d826cc0e02f5b35e5c88d2c
+          networkx==3.7 --hash=sha256:e3fd2c13a7814cee3746340d8d7f8598a67f16a58bf47fb7f8793fab6efca1b0
+          numpy==2.3.5 --hash=sha256:612a95a17655e213502f60cfb9bf9408efdc9eb1d5f50535cc6eb365d11b42b5
+          setuptools==81.0.0 --hash=sha256:fdd925d5c5d9f62e4b74b30d6dd7828ce236fd6ed998a08d81de62ce5a6310d6
+          sympy==1.14.0 --hash=sha256:e091cc3e99d2141a0ba2847328f5479b05d94a6635cb96148ccb3f34671bd8f5
+          tokenizers==0.23.3 --hash=sha256:68649e97d5b43c44c031d8d848874a6eecae8f8fe40ea989aa777a5a83aca716
+          torch==2.11.0 --hash=sha256:4b5866312ee6e52ea625cd211dcb97d6a2cdc1131a5f15cc0d87eec948f6dd34
+          typing_extensions==4.16.0 --hash=sha256:481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8
+          WHEELS
+          env/bin/python -m pip --isolated --disable-pip-version-check install \
+            --require-hashes --no-deps --only-binary=:all: --no-cache-dir -r wheels.txt
+          {
+            sw_vers
+            sysctl -n hw.model machdep.cpu.brand_string
+            env/bin/python -c 'import torch, tokenizers, sys; print(sys.version, torch.__version__, tokenizers.__version__)'
+            shasum -a 256 train.tar.gz data/input/protocol.json
+          } | tee results/platform.txt
+
+      - name: Continue the split checkpoint with paired 1.0 and 1.5 losses
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$TRAIN_DIR/data"
+          export OMP_NUM_THREADS=2 RAYON_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1
+          export PYTHONDONTWRITEBYTECODE=1
+          "$HOME/bin/with-macmini-lock" "$TRAIN_DIR/env/bin/python" -u \
+            experiments/tiny-model-compare/train_phase3.py . ../results | tee ../results/train.log
+          "$TRAIN_DIR/env/bin/python" - <<'PY'
+          import hashlib, json
+          from pathlib import Path
+          def digest(path):
+              return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+          out = Path("../results")
+          rows = json.loads((out / "runs.json").read_text())
+          if [(r["seed"], r["validity_weight"]) for r in rows] != [
+              (s, w) for s in (211226, 211227) for w in (1.0, 1.5)
+          ]:
+              raise SystemExit("Incorrect arms")
+          for i, t in enumerate(rows):
+              history = t["history"]
+              winner = max(history, key=lambda x: (x["dev"]["macro"], x["dev"]["exact"]))
+              if (t["steps"] != 600 or t["selected"] != winner["step"]
+                      or [x["step"] for x in history] != [0, 150, 300, 450, 600]
+                      or any(x["dev"]["n"] != 1483 for x in history)
+                      or history[0] != rows[0]["history"][0]
+                      or t["batches"] != rows[i ^ 1]["batches"]
+                      or t["parent_sha256"] != digest("base/checkpoint.pt")
+                      or t["protocol"] != digest("input/protocol.json")):
+                  raise SystemExit("Pairing or selection failure")
+              for export, step in [("selected", t["selected"]), ("final", 600)]:
+                  root = out / f"s{t['seed']}-v{t['validity_weight']:.1f}" / export
+                  model = json.loads((root / "result.json").read_text())
+                  if (json.loads((root / "training.json").read_text()) != dict(t, export_step=step)
+                          or digest(root / "tokenizer.json") != digest("base/tokenizer.json")
+                          or model["sha256"] != digest(root / "weights.bin")
+                          or (root / "weights.bin").stat().st_size != 501504
+                          or "#define TINY_FACTORED 1" not in (root / "c/tiny_config.h").read_text()
+                          or not (root / "c/tiny_weights.h").is_file()
+                          or not (root / "checkpoint.pt").is_file()):
+                      raise SystemExit("Export mismatch")
+          PY
+          cp input/protocol.json ../results/
+          cd ../results
+          shasum -a 256 platform.txt train.log runs.json protocol.json \
+            s*/*/*.json s*/*/*.pt s*/*/*.bin s*/*/c/*.h > SHA256SUMS.m6
+          shasum -a 256 -c SHA256SUMS.m6
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: tiny-mamba2-phase3-${{ github.run_id }}
+          path: ${{ steps.fetch.outputs.results }}/
+          if-no-files-found: error
+          retention-days: 14
