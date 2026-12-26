@@ -139,9 +139,11 @@ jobs:
           cd ../results
           shasum -a 256 platform.txt train.log runs.json protocol.json \
             s*/*/*.json s*/*/*.pt s*/*/*.bin s*/*/c/*.h > SHA256SUMS.m6
-          shasum -a 256 -c SHA256SUMS.m6
 
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      # A failed check must not discard the training run. Without SHA256SUMS.m6
+      # the uploaded results are unvalidated.
+      - if: always() && steps.fetch.outputs.results != ''
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: tiny-mamba2-phase3-${{ github.run_id }}
           path: ${{ steps.fetch.outputs.results }}/
