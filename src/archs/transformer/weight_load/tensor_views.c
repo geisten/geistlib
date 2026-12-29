@@ -71,7 +71,7 @@ compute_weight_arena_capacity(const struct geist_backend          *be,
          * refusal comes from resolve_weight, not from a cap (#561). A
          * backend that resolves the matrix natively leaves it unused. */
         const size_t elems = gguf_tensor_elem_count(t);
-        if (t->n_dims == 2 && (t->dtype == GGUF_TYPE_F16 || t->dtype == GGUF_TYPE_BF16) &&
+        if (gguf_tensor_rank(t) == 2 && (t->dtype == GGUF_TYPE_F16 || t->dtype == GGUF_TYPE_BF16) &&
             elems <= (4u << 20)) {
             total += (elems * sizeof(float) + 63u) & ~((size_t) 63u);
         }
@@ -313,7 +313,7 @@ rope_il_rows_alloc(struct transformer_arch_state *st, struct gguf_ctx *gguf, siz
                                 expected_elems);
         return GEIST_E_FORMAT;
     }
-    const size_t n_rows = t->n_dims == 2 ? (size_t) t->dims[1] : 0;
+    const size_t n_rows = gguf_tensor_rank(t) == 2 ? (size_t) t->dims[1] : 0;
     if (rope_il_head_dim > 0 &&
         (rope_il_head_dim % 2 != 0 || n_rows == 0 || n_rows % rope_il_head_dim != 0)) {
         geist_backend_set_error(be,
@@ -468,7 +468,7 @@ rope_il_rows_alloc(struct transformer_arch_state *st, struct gguf_ctx *gguf, siz
      * uploads it at resolve_weight and none of it lands in a device heap
      * the backend budgets for scratch (Vulkan's BAR window); else a
      * backend-owned buffer. */
-    const size_t n_rows = t->n_dims == 2 ? (size_t) t->dims[1] : 0;
+    const size_t n_rows = gguf_tensor_rank(t) == 2 ? (size_t) t->dims[1] : 0;
     if (rope_il_head_dim > 0) {
         if (rope_il_head_dim % 2 != 0 || n_rows == 0 || n_rows % rope_il_head_dim != 0 ||
             t->nbytes % n_rows != 0) {

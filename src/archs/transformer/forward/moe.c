@@ -36,6 +36,7 @@
 
 #include "../moe_gpu.h"
 #include "../moe_profile.h"
+#include "../rotation.h"
 #include "heap.h"
 #include "par.h"
 #include "profile.h"
@@ -524,6 +525,9 @@ static bool moe_expert_rows(const struct moe_job *j, size_t e, size_t row0, size
     const float *ub    = moe_bias(j, j->L->moe_up_b, e, inter);
     const float *db    = moe_bias(j, j->L->moe_down_b, e, j->d);
     ok                 = moe_act(j, row0, m, 0, inter, gb, ub);
+    /* prism.hadamard, experts alone: a routed expert's down is folded. */
+    if (ok && e < j->n_routed)
+        ok = transformer_rotate_expert_rows(sess->model, m, inter, g) == GEIST_OK;
     if (ok)
         moe_linear(m, j->prefill, g, &j->L->moe_down_w[e], j->be, y, &ok);
     for (size_t r = 0; ok && db != nullptr && r < m; r++)
@@ -976,6 +980,12 @@ enum geist_status blk_moe_ffn(struct transformer_layer_forward_ctx *ctx) {
     }
     if (xs != sess->moe_x_host)
         v->buffer_unmap(xb);
+    /* prism.hadamard, experts alone: the routed experts' gate and up are
+     * folded, so their rows are rotated; the shared expert's, bucketed
+     * last, are not, and neither was the router's input. */
+    s = transformer_rotate_expert_rows(st, sess->moe_row_start[n_exp], d, sess->moe_xg);
+    if (s != GEIST_OK)
+        return s;
     moe_profile_mark(MOE_PROFILE_GATHER, &t0);
 
     /* Every active expert in one parallel region. */
@@ -1062,6 +1072,11 @@ enum geist_status blk_moe_ffn(struct transformer_layer_forward_ctx *ctx) {
         struct moe_split sp = {.j = j, .parts = parts, .pass = 0};
         atomic_init(&sp.failed, false);
         geist_par_for(j->n_active * parts, moe_split_worker, &sp);
+        /* prism.hadamard, experts alone: the routed experts' activations,
+         * whole rows, between the passes (moe_expert_rows' place). */
+        if (transformer_rotate_expert_rows(st, sess->moe_row_start[n_exp], j->inter, sess->moe_g) !=
+            GEIST_OK)
+            atomic_store_explicit(&sp.failed, true, memory_order_relaxed);
         sp.pass = 1;
         geist_par_for(j->n_active * parts, moe_split_worker, &sp);
         if (atomic_load_explicit(&sp.failed, memory_order_relaxed))

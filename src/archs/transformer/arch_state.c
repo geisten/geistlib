@@ -1580,7 +1580,7 @@ size_t transformer_head_dim_max(const struct transformer_arch_state *st) {
      * before any forward pass. In mmap-alias mode the folded norms get
      * buffers of their own (the GGUF pages are read-only, #72). */
     if (opts != nullptr) {
-        if (st->rotation.active && opts->awq_scales_path != nullptr) {
+        if ((st->rotation.active || st->rotation.experts) && opts->awq_scales_path != nullptr) {
             geist_backend_set_error(be,
                                     GEIST_E_UNSUPPORTED,
                                     "transformer: AWQ on a rotated (prism.hadamard) model");
@@ -1694,10 +1694,15 @@ enum geist_status transformer_state_create_from_gguf(struct geist_backend       
             ms->moe_session_kv_bytes = 0;
     }
     if (s == GEIST_OK && (*out)->moe_cpu != nullptr) {
-        s = moe_gpu_attach(*out, be);
+        /* ponytail: folded experts (rotation.experts) all stay on the CPU,
+         * where their rows are rotated; a GPU copy needs the rotation in
+         * the backend's expert kernels (before gate / up, before down). */
+        const bool gpu = !(*out)->rotation.experts;
+        if (gpu)
+            s = moe_gpu_attach(*out, be);
         if (s == GEIST_OK)
             s = moe_resolve_cold(*out);
-        if (s == GEIST_OK)
+        if (s == GEIST_OK && gpu)
             moe_gpu_stage_calibrate(*out);
         if (s != GEIST_OK) {
             transformer_state_destroy(*out);
@@ -2107,6 +2112,10 @@ void transformer_state_destroy(struct transformer_arch_state *st) {
                     be->desc->vtbl->buffer_destroy(be, L->bufs[b]);
                 }
             }
+            for (size_t r = 0; r < L->n_repacked; r++) {
+                safe_free(&L->repacked[r]);
+            }
+            L->n_repacked = 0;
             {
                 void *p1 = L->o_awq_inv_scale;
                 void *p2 = L->down_awq_inv_scale;

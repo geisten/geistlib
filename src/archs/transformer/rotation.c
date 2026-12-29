@@ -10,6 +10,7 @@
 #include "checked.h"
 #include "forward/internal.h"
 #include "gguf_reader.h"
+#include "hadamard.h"
 #include "heap.h"
 
 #include <geist_backend.h>
@@ -45,8 +46,28 @@ static const struct {
 
 constexpr int ROT_KIND_COUNT = (int) (sizeof ROT_KINDS / sizeof ROT_KINDS[0]);
 
+/* The other folded set (rotation.experts): a mixture of experts' routed
+ * experts and nothing else, on every layer that has experts. gate and up
+ * read the block's normed input, down the activation (blk_moe_ffn). */
+static const char *const EXPERT_KINDS[] = {"ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"};
+
+constexpr int EXPERT_KIND_COUNT = (int) (sizeof EXPERT_KINDS / sizeof EXPERT_KINDS[0]);
+static_assert(EXPERT_KIND_COUNT <= ROT_KIND_COUNT, "check_weight_names sizes seen[] by ROT_KINDS");
+
 static bool kind_on_layer(size_t k, enum transformer_mixer_kind mixer) {
     return ROT_KINDS[k].mixer == MIXER_ANY || ROT_KINDS[k].mixer == mixer;
+}
+
+/* Whether layer L carries kind k of the state's folded set. */
+static bool kind_expected(const struct transformer_arch_state    *st,
+                          const struct transformer_layer_weights *L,
+                          size_t                                  k) {
+    return st->rotation.experts ? k < (size_t) EXPERT_KIND_COUNT && L->moe_gate_w != nullptr
+                                : kind_on_layer(k, L->mixer);
+}
+
+static const char *kind_name(const struct transformer_arch_state *st, size_t k) {
+    return st->rotation.experts ? EXPERT_KINDS[k] : ROT_KINDS[k].name;
 }
 
 /* The weight a kind names, for its input width. */
@@ -73,8 +94,10 @@ static bool meta_str_is(struct gguf_ctx *g, const char *key, const char *want) {
     return v != nullptr && len == strlen(want) && memcmp(v, want, len) == 0;
 }
 
-/* "blk.<i>.<kind>.weight" -> (i, kind); false on anything else. */
-static bool parse_layer_name(const char *s, size_t len, size_t *layer, size_t *kind) {
+/* "blk.<i>.<kind>.weight" -> (i, kind), kind an index into the dense
+ * kinds or, with `experts`, the expert kinds; false on anything else. */
+static bool
+parse_layer_name(bool experts, size_t len, const char s[static len], size_t *layer, size_t *kind) {
     static const char pre[] = "blk.";
     static const char suf[] = ".weight";
     if (len <= sizeof pre - 1 + sizeof suf - 1 || memcmp(s, pre, sizeof pre - 1) != 0 ||
@@ -97,9 +120,10 @@ static bool parse_layer_name(const char *s, size_t len, size_t *layer, size_t *k
         return false;
     }
     const size_t kind_len = len - (sizeof suf - 1) - i;
-    for (size_t k = 0; k < (size_t) ROT_KIND_COUNT; k++) {
-        if (strlen(ROT_KINDS[k].name) == kind_len &&
-            memcmp(s + i, ROT_KINDS[k].name, kind_len) == 0) {
+    const size_t n_kinds  = (size_t) (experts ? EXPERT_KIND_COUNT : ROT_KIND_COUNT);
+    for (size_t k = 0; k < n_kinds; k++) {
+        const char *name = experts ? EXPERT_KINDS[k] : ROT_KINDS[k].name;
+        if (strlen(name) == kind_len && memcmp(s + i, name, kind_len) == 0) {
             *layer = idx;
             *kind  = k;
             return true;
@@ -113,8 +137,9 @@ static bool is_name(const char *s, size_t len, const char *want) {
 }
 
 /* Exactly the folded set the forward pass rotates: every kind of every
- * layer's mixer, all three FFN projections, and output.weight — no more,
- * no less, no duplicates. */
+ * layer's mixer, all three FFN projections, and output.weight — or, for
+ * rotation.experts, the three expert tensors of every layer that has
+ * experts — no more, no less, no duplicates. */
 [[nodiscard]] static enum geist_status check_weight_names(struct transformer_arch_state *st,
                                                           struct gguf_ctx               *g) {
     uint32_t       vt = 0;
@@ -144,10 +169,10 @@ static bool is_name(const char *s, size_t len, const char *want) {
         size_t layer = 0;
         size_t kind  = (size_t) ROT_KIND_COUNT;
         bool  *slot  = nullptr;
-        if (is_name(name, len, "output.weight")) {
+        if (!st->rotation.experts && is_name(name, len, "output.weight")) {
             slot = seen_output;
-        } else if (parse_layer_name(name, len, &layer, &kind) && layer < st->n_layers &&
-                   kind_on_layer(kind, st->layers[layer].mixer)) {
+        } else if (parse_layer_name(st->rotation.experts, len, name, &layer, &kind) &&
+                   layer < st->n_layers && kind_expected(st, &st->layers[layer], kind)) {
             slot = &seen[layer * ROT_KIND_COUNT + kind];
         }
         if (slot == nullptr) {
@@ -160,18 +185,34 @@ static bool is_name(const char *s, size_t len, const char *want) {
     }
     for (size_t l = 0; s == GEIST_OK && l < st->n_layers; l++) {
         for (size_t k = 0; k < (size_t) ROT_KIND_COUNT; k++) {
-            if (kind_on_layer(k, st->layers[l].mixer) && !seen[l * ROT_KIND_COUNT + k]) {
-                s = fail(st, GEIST_E_FORMAT, "layer only partially rotated", ROT_KINDS[k].name);
+            if (kind_expected(st, &st->layers[l], k) && !seen[l * ROT_KIND_COUNT + k]) {
+                s = fail(st, GEIST_E_FORMAT, "layer only partially rotated", kind_name(st, k));
                 break;
             }
         }
     }
-    if (s == GEIST_OK && !*seen_output) {
+    if (s == GEIST_OK && !st->rotation.experts && !*seen_output) {
         s = fail(st, GEIST_E_FORMAT, "output.weight not rotated", nullptr);
     }
     void *vp = seen;
     safe_free(&vp);
     return s;
+}
+
+/* Whether weight_names starts with an expert tensor: such a file folds its
+ * experts alone, and check_weight_names holds every name to that set. */
+static bool first_name_is_expert(struct gguf_ctx *g) {
+    uint32_t       vt = 0;
+    uint64_t       n  = 0;
+    const uint8_t *p  = nullptr;
+    if (!gguf_get_meta_array_info(g, "prism.hadamard.weight_names", &vt, &n, &p) ||
+        vt != GGUF_META_VT_STRING) {
+        return false;
+    }
+    struct gguf_str_iter it   = {.p = p, .left = n};
+    const char          *name = nullptr;
+    size_t               len = 0, layer = 0, kind = 0;
+    return gguf_str_next(&it, &name, &len) && parse_layer_name(true, len, name, &layer, &kind);
 }
 
 [[nodiscard]] static enum geist_status check_inverse_names(struct transformer_arch_state *st,
@@ -235,6 +276,14 @@ static bool is_name(const char *s, size_t len, const char *want) {
         }
         enum geist_status    s   = ok ? GEIST_OK : GEIST_E_FORMAT;
         struct geist_buffer *buf = nullptr;
+        if (s == GEIST_OK && st->rotation.experts) {
+            /* The experts' rows are rotated on the host (blk_moe_ffn). */
+            st->rotation.signs[st->rotation.n_signs].width = (size_t) w;
+            st->rotation.signs[st->rotation.n_signs].host  = host;
+            st->rotation.n_signs++;
+            off += (uint64_t) w;
+            continue;
+        }
         if (s == GEIST_OK) {
             s = vt->buffer_create(st->backend,
                                   (size_t) w * sizeof(float),
@@ -268,6 +317,15 @@ static struct geist_buffer *signs_for(const struct transformer_arch_state *st, s
     for (size_t i = 0; i < st->rotation.n_signs; i++) {
         if (st->rotation.signs[i].width == width) {
             return st->rotation.signs[i].buf;
+        }
+    }
+    return nullptr;
+}
+
+static const float *host_signs_for(const struct transformer_arch_state *st, size_t width) {
+    for (size_t i = 0; i < st->rotation.n_signs; i++) {
+        if (st->rotation.signs[i].width == width) {
+            return st->rotation.signs[i].host;
         }
     }
     return nullptr;
@@ -310,8 +368,13 @@ static bool backend_rotates(const struct transformer_arch_state *st,
     if (width == 0 || width % st->rotation.block != 0) {
         return fail(st, GEIST_E_FORMAT, "block size does not divide an input width", nullptr);
     }
-    if (explicit_signs && signs_for(st, width) == nullptr) {
+    if (explicit_signs && signs_for(st, width) == nullptr && host_signs_for(st, width) == nullptr) {
         return fail(st, GEIST_E_FORMAT, "no sign vector for an input width", nullptr);
+    }
+    if (st->rotation.experts) { /* on the host: geist_hadamard_rows' own bounds */
+        return geist_hadamard_geometry_ok(width, st->rotation.block, 0, 0, 0, false)
+                       ? GEIST_OK
+                       : fail(st, GEIST_E_UNSUPPORTED, "unsupported block size", nullptr);
     }
     if (!backend_rotates(st, width, grouped_v, inverse)) {
         return fail(st,
@@ -332,13 +395,16 @@ enum geist_status transformer_rotation_load(struct transformer_arch_state *st) {
     if (version != 1) {
         return fail(st, GEIST_E_UNSUPPORTED, "unsupported version", nullptr);
     }
-    if (st->family == nullptr || !st->family->rotation) {
+    /* The experts' rotation is the shared MoE block's (blk_moe_ffn), for
+     * any family; the dense call sites are a family's own. */
+    const bool experts = first_name_is_expert(g);
+    if (!experts && (st->family == nullptr || !st->family->rotation)) {
         return fail(st, GEIST_E_UNSUPPORTED, "not wired for this model family", nullptr);
     }
     if (st->n_mtp_layers != 0) {
         return fail(st, GEIST_E_UNSUPPORTED, "MTP layers are not rotated", nullptr);
     }
-    if (st->output_table.buffer == st->embed_table.buffer) {
+    if (!experts && st->output_table.buffer == st->embed_table.buffer) {
         return fail(st, GEIST_E_UNSUPPORTED, "tied lm_head", nullptr);
     }
     if (!meta_str_is(g, "prism.hadamard.transform", "normalized-sylvester-walsh-hadamard")) {
@@ -363,13 +429,33 @@ enum geist_status transformer_rotation_load(struct transformer_arch_state *st) {
         grouped = false;
     }
     st->rotation.gdn_v_grouped = grouped;
+    st->rotation.experts       = experts;
 
     enum geist_status s = check_weight_names(st, g);
     if (s == GEIST_OK) {
         s = check_inverse_names(st, g);
     }
+    if (s == GEIST_OK && st->rotation.experts && (st->rotation.embed_inverse || grouped)) {
+        s = fail(st, GEIST_E_FORMAT, "experts alone: no inverse, no grouped values", nullptr);
+    }
     if (s == GEIST_OK && explicit_signs) {
         s = load_signs(st, g);
+    }
+    /* Experts alone: their input widths, the residual and the activation. */
+    for (size_t l = 0; s == GEIST_OK && st->rotation.experts && l < st->n_layers; l++) {
+        const struct transformer_layer_weights *L = &st->layers[l];
+        if (L->moe_gate_w != nullptr) {
+            s = check_width(st, st->d_model, explicit_signs, false, false);
+            if (s == GEIST_OK) {
+                s = check_width(st, L->intermediate, explicit_signs, false, false);
+            }
+        }
+    }
+    if (st->rotation.experts) {
+        if (s != GEIST_OK) {
+            transformer_rotation_release(st);
+        }
+        return s; /* active stays false: no dense call site rotates */
     }
     /* Widths: the residual stream (every normed input, the lm_head input,
      * the embedding rows) and each layer's mixer-output and FFN widths. */
@@ -408,8 +494,21 @@ void transformer_rotation_release(struct transformer_arch_state *st) {
         if (st->rotation.signs[i].buf != nullptr) {
             st->backend->desc->vtbl->buffer_destroy(st->backend, st->rotation.signs[i].buf);
         }
+        void *hp = st->rotation.signs[i].host;
+        safe_free(&hp);
     }
     st->rotation = (struct transformer_rotation) {0};
+}
+
+enum geist_status transformer_rotate_expert_rows(const struct transformer_arch_state *st,
+                                                 size_t                               rows,
+                                                 size_t                               width,
+                                                 float                               *x) {
+    if (!st->rotation.experts || rows == 0) {
+        return GEIST_OK;
+    }
+    return geist_hadamard_rows(
+            rows, width, st->rotation.block, 0, 0, 0, false, x, host_signs_for(st, width), x);
 }
 
 enum geist_status transformer_rotate(const struct transformer_arch_state *st,

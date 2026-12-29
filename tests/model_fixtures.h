@@ -85,6 +85,15 @@ struct mf_qwen35 {
     uint32_t experts, used;
     bool     dense_twin, gate_ramp;
     bool     no_shared_key; /* no expert_shared_feed_forward_length */
+    /* prism.hadamard over the routed experts alone, in blocks of
+     * fold_experts (0: none; it divides d_model and ffn): every row of
+     * ffn_{gate,up,down}_exps is written as H(S row) (mf_fold_row), from
+     * the draws of the unfolded model of the same seed, and the
+     * prism.hadamard.* keys name the three tensors of every layer. So the
+     * model computes what the unfolded one does. fold_no_keys leaves the
+     * keys out: folded weights nothing rotates for. */
+    uint32_t fold_experts;
+    bool     fold_no_keys;
 };
 
 static inline void mf_key(struct tf_buf *o, const char *key, uint32_t type) {
@@ -129,7 +138,31 @@ struct mf_tensor {
     bool         q8_0;     /* stored as Q8_0 of its values (ne0 a multiple of 32) */
     bool         q4k;      /* stored as Q4_K blocks of random codes (ne0 a multiple of 256) */
     uint64_t     kvb_pair; /* MF_KB: the value dims; MF_VB: nope */
+    uint64_t     fold;     /* F32 MF_RAND: each row of ne0 as mf_fold_row's, blocks of fold */
 };
+
+/* prism.hadamard's fold of a weight row, written out here independently
+ * of the engine's transform: w' = H(S w), S the signs mf_fold_sign and H
+ * the orthonormal Sylvester Walsh-Hadamard matrix on each block. */
+static inline float mf_fold_sign(uint64_t i) {
+    return (i * 7 + 3) % 5 < 2 ? -1.0f : 1.0f;
+}
+
+static inline void mf_fold_row(uint64_t n, uint64_t block, float v[static n]) {
+    for (uint64_t i = 0; i < n; i++)
+        v[i] *= mf_fold_sign(i);
+    for (uint64_t b = 0; b < n; b += block) {
+        for (uint64_t len = 1; len < block; len *= 2)
+            for (uint64_t i = 0; i < block; i += 2 * len)
+                for (uint64_t j = i; j < i + len; j++) {
+                    const float p = v[b + j], q = v[b + j + len];
+                    v[b + j]       = p + q;
+                    v[b + j + len] = p - q;
+                }
+        for (uint64_t i = 0; i < block; i++)
+            v[b + i] /= sqrtf((float) block);
+    }
+}
 
 struct mf_tensors {
     struct mf_tensor *t;
@@ -161,6 +194,7 @@ mf_add(struct mf_tensors *ts, uint64_t ne0, uint64_t ne1, enum mf_fill fill, con
     t->q8_0     = false;
     t->q4k      = false;
     t->kvb_pair = 0;
+    t->fold     = 0;
 }
 
 static inline uint64_t mf_elems(const struct mf_tensor *t) {
@@ -226,6 +260,23 @@ static inline void mf_write_tensors(struct tf_buf *o, struct mf_tensors *ts, uin
                     tf_put(o, &byte, 1);
                 }
             }
+            continue;
+        }
+        if (t->fold != 0) {
+            float *row = malloc(t->ne0 * sizeof *row);
+            if (row == nullptr) {
+                fprintf(stderr, "model_fixtures: out of memory\n");
+                exit(1);
+            }
+            for (uint64_t e = 0; e < mf_elems(t); e++) {
+                row[e % t->ne0] = mf_weight(&s) * t->scale;
+                if (e % t->ne0 != t->ne0 - 1)
+                    continue;
+                mf_fold_row(t->ne0, t->fold, row);
+                for (uint64_t j = 0; j < t->ne0; j++)
+                    tf_f32(o, row[j]);
+            }
+            free(row);
             continue;
         }
         /* kv_b row (h, j) of nope + v rows per head, column r. */
@@ -510,6 +561,8 @@ static inline struct tf_buf mf_qwen35_gguf(const struct mf_qwen35 *c) {
         ts.t[ts.n - 1].ne2 = c->experts;
         mf_add(&ts, c->ffn, c->d_model, routed, "blk.%u.ffn_down_exps.weight", l);
         ts.t[ts.n - 1].ne2 = c->experts;
+        for (size_t p = 1; p <= 3 && routed == MF_RAND; p++)
+            ts.t[ts.n - p].fold = c->fold_experts;
         mf_add(&ts,
                c->d_model,
                0,
@@ -551,9 +604,46 @@ static inline struct tf_buf mf_qwen35_gguf(const struct mf_qwen35 *c) {
     tf_put(&o, "GGUF", 4);
     tf_u32(&o, 3);
     tf_u64(&o, ts.n);
-    tf_u64(&o, 1 + n_u32 + 2 + TF_TOKENIZER_KEYS);
+    const bool fold_keys = c->fold_experts != 0 && !c->fold_no_keys;
+    tf_u64(&o, 1 + n_u32 + 2 + TF_TOKENIZER_KEYS + (fold_keys ? 8 : 0));
     mf_key(&o, "general.architecture", TF_GGUF_STRING);
     tf_gstr(&o, arch, strlen(arch));
+    if (fold_keys) {
+        static const char *const str[][2] = {
+                {"prism.hadamard.transform", "normalized-sylvester-walsh-hadamard"},
+                {"prism.hadamard.axis", "input-last-dimension"},
+                {"prism.hadamard.sign_mode", "explicit"}};
+        static const char *const proj[]    = {"gate", "up", "down"};
+        const uint32_t           widths[2] = {c->d_model, c->ffn};
+        const uint64_t           n_w       = c->d_model == c->ffn ? 1 : 2;
+        mf_key(&o, "prism.hadamard.version", TF_GGUF_UINT32);
+        tf_u32(&o, 1);
+        mf_key(&o, "prism.hadamard.block_size", TF_GGUF_UINT32);
+        tf_u32(&o, c->fold_experts);
+        for (size_t i = 0; i < 3; i++) {
+            mf_key(&o, str[i][0], TF_GGUF_STRING);
+            tf_gstr(&o, str[i][1], strlen(str[i][1]));
+        }
+        mf_key(&o, "prism.hadamard.weight_names", TF_GGUF_ARRAY);
+        tf_u32(&o, TF_GGUF_STRING);
+        tf_u64(&o, 3 * (uint64_t) c->layers);
+        for (uint32_t l = 0; l < c->layers; l++)
+            for (size_t p = 0; p < 3; p++) {
+                snprintf(key, sizeof key, "blk.%u.ffn_%s_exps.weight", l, proj[p]);
+                tf_gstr(&o, key, strlen(key));
+            }
+        mf_key(&o, "prism.hadamard.sign_widths", TF_GGUF_ARRAY);
+        tf_u32(&o, 5); /* GGUF int32 */
+        tf_u64(&o, n_w);
+        for (uint64_t i = 0; i < n_w; i++)
+            tf_u32(&o, widths[i]);
+        mf_key(&o, "prism.hadamard.sign_values", TF_GGUF_ARRAY);
+        tf_u32(&o, 5);
+        tf_u64(&o, n_w == 1 ? widths[0] : (uint64_t) widths[0] + widths[1]);
+        for (uint64_t i = 0; i < n_w; i++)
+            for (uint32_t j = 0; j < widths[i]; j++)
+                tf_u32(&o, (uint32_t) (int32_t) mf_fold_sign(j));
+    }
     for (size_t i = 0, j = 0; j < n_u32; i++) {
         if (c->experts > 0 && (i == 12 || (i == 14 && c->no_shared_key)))
             continue; /* no dense width; the shared width left out */

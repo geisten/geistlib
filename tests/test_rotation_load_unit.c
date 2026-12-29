@@ -21,6 +21,12 @@
  *             the block size, the inverse or the grouped-value
  *             permutation (#495: probe-and-bind, not a null test).
  *
+ *   experts alone: a file that folds only ffn_{gate,up,down}_exps is
+ *             accepted for any family, with a tied lm_head and on a backend
+ *             without the slot (the MoE block rotates on the host), and
+ *             held to its own set: every layer that has experts, all three
+ *             tensors, no dense weight, no inverse, no grouped values.
+ *
  * Every refusal must also leave no sign buffers behind.
  */
 #define GEIST_INTERNAL_ARCH_LAYER
@@ -338,6 +344,32 @@ static void tw_probe(struct model *m) {
     g_be->desc = &g_probe_desc;
 }
 
+/* A mixture of experts: experts of width 256 on both layers, or on layer 0
+ * alone. Only the pointer is read. */
+static struct geist_weight g_expert_w;
+static void                tw_experts(struct model *m) {
+    for (size_t l = 0; l < 2; l++) {
+        m->layers[l].moe_gate_w   = &g_expert_w;
+        m->layers[l].intermediate = 256;
+    }
+}
+static void tw_experts_layer0(struct model *m) {
+    tw_experts(m);
+    m->layers[1].moe_gate_w = nullptr;
+}
+static void tw_experts_tied(struct model *m) {
+    tw_experts(m);
+    tw_tied(m);
+}
+static void tw_experts_mtp(struct model *m) {
+    tw_experts(m);
+    tw_mtp(m);
+}
+static void tw_experts_no_slot(struct model *m) {
+    tw_experts(m);
+    tw_no_slot(m);
+}
+
 int main(void) {
     GEIST_SKIP_IF(geist_backend_create("cpu_scalar", nullptr, nullptr, &g_be) != GEIST_OK,
                   "cpu_scalar backend not compiled in");
@@ -478,7 +510,65 @@ int main(void) {
     use_refusing_probe(refuse_permutation);
     model_free(expect("permutation refused, values not grouped", &s, GEIST_OK, tw_probe));
     g_be->desc = real;
-    s          = base();
+
+    /* ---- experts alone: the routed experts of every layer with experts,
+     * rotated on the host by the shared MoE block ---- */
+    static const char *EXP_NAMES[] = {
+            "blk.0.ffn_gate_exps.weight",
+            "blk.0.ffn_up_exps.weight",
+            "blk.0.ffn_down_exps.weight",
+            "blk.1.ffn_gate_exps.weight",
+            "blk.1.ffn_up_exps.weight",
+            "blk.1.ffn_down_exps.weight",
+            "output.weight",
+    };
+    struct spec ex = base();
+    ex.names       = EXP_NAMES;
+    ex.n_names     = 6;
+    ex.n_inv       = 0;
+    ex.grouped     = false;
+    s              = ex;
+    m              = expect("experts alone", &s, GEIST_OK, tw_experts);
+    g_fails += geist_expect(m->st.rotation.experts && !m->st.rotation.active &&
+                                    m->st.rotation.block == 64 && m->st.rotation.n_signs == 2 &&
+                                    m->st.rotation.signs[0].host != nullptr &&
+                                    m->st.rotation.signs[0].buf == nullptr,
+                            "experts alone: host signs, dense call sites inactive");
+    model_free(m);
+    /* Nothing of the dense set's applies: any family, a tied lm_head, a
+     * backend without the slot. */
+    s.arch = "llama";
+    model_free(
+            expect("experts alone, a family without dense call sites", &s, GEIST_OK, tw_experts));
+    s = ex;
+    model_free(expect("experts alone, tied lm_head", &s, GEIST_OK, tw_experts_tied));
+    model_free(expect("experts alone, backend without the slot", &s, GEIST_OK, tw_experts_no_slot));
+    g_be->desc = real;
+    s.n_names  = 3;
+    model_free(expect("experts on layer 0 alone", &s, GEIST_OK, tw_experts_layer0));
+
+    s = ex;
+    model_free(expect(
+            "experts alone: a layer's experts missing", &s, GEIST_E_FORMAT, tw_experts_layer0));
+    s.n_names = 5;
+    model_free(expect("experts alone: layer partially rotated", &s, GEIST_E_FORMAT, tw_experts));
+    s.n_names = 7; /* + output.weight */
+    model_free(expect("experts alone: a dense weight too", &s, GEIST_E_FORMAT, tw_experts));
+    s       = ex;
+    s.n_inv = 1;
+    model_free(expect("experts alone: inverse embedding", &s, GEIST_E_FORMAT, tw_experts));
+    s         = ex;
+    s.grouped = true;
+    model_free(expect("experts alone: grouped values", &s, GEIST_E_FORMAT, tw_experts));
+    s          = ex;
+    s.n_widths = 1;
+    s.n_vals   = 128;
+    model_free(expect("experts alone: no sign vector for down", &s, GEIST_E_FORMAT, tw_experts));
+    s       = ex;
+    s.block = 512;
+    model_free(expect("experts alone: block does not divide", &s, GEIST_E_FORMAT, tw_experts));
+    s = ex;
+    model_free(expect("experts alone: MTP layers", &s, GEIST_E_UNSUPPORTED, tw_experts_mtp));
 
     geist_backend_destroy(g_be);
     if (g_fails == 0) {
