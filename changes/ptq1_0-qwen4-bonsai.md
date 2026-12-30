@@ -15,3 +15,6 @@
     `ssm_alpha` and `hc_*_down` / `hc_*_inject` as separate tensors, store
     every tensor with four dimensions (trailing 1s), or bundle an MTP block
     (ignored: no draft head for this family).
+  Against llama.cpp on the same token IDs: same top-1 on three prompts,
+  192 of 192 greedy tokens identical
+  (`benchmark/results/BONSAI3_QWEN4_PARITY.md`).
