@@ -2062,7 +2062,8 @@ static struct gguf_ctx *gguf_src_open(const struct gguf_src *src) {
  * once per model, backend pair and kernel generation and kept in
  * <cache>/offload/ (not under CI, whose runs must not depend on an earlier
  * job's); GEIST_OFFLOAD_M_MIN overrides it. */
-constexpr size_t OFFLOAD_CAL_LO = 16, OFFLOAD_CAL_HI = 96;
+constexpr size_t OFFLOAD_CAL_LO = 16;
+constexpr size_t OFFLOAD_CAL_HI = 96;
 
 /* The cache file of `st` and its twins; false: no cache. */
 static bool

@@ -103,8 +103,12 @@ struct mf_qwen35 {
     uint32_t hc, hc_rank;
 };
 
-constexpr uint32_t MF_NGRAM = 3, MF_NGRAM_PER = 2, MF_NGRAM_VOCAB = 7, MF_NGRAM_DIM = 4;
-constexpr uint32_t MF_NGRAM_CONV = 3, MF_NGRAM_HEADS = (MF_NGRAM - 1) * MF_NGRAM_PER;
+constexpr uint32_t MF_NGRAM       = 3;
+constexpr uint32_t MF_NGRAM_PER   = 2;
+constexpr uint32_t MF_NGRAM_VOCAB = 7;
+constexpr uint32_t MF_NGRAM_DIM   = 4;
+constexpr uint32_t MF_NGRAM_CONV  = 3;
+constexpr uint32_t MF_NGRAM_HEADS = (MF_NGRAM - 1) * MF_NGRAM_PER;
 
 static inline void mf_key(struct tf_buf *o, const char *key, uint32_t type) {
     tf_gstr(o, key, strlen(key));

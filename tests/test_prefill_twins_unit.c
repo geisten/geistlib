@@ -316,7 +316,7 @@ int main(void) {
         DIR           *d     = opendir(dir);
         struct dirent *e;
         while (d != nullptr && (e = readdir(d)) != nullptr) {
-            char path[512];
+            char path[sizeof dir + sizeof e->d_name + 1];
             snprintf(path, sizeof path, "%s/%s", dir, e->d_name);
             if (e->d_name[0] != '.') {
                 files++;
