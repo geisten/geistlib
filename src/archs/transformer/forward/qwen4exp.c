@@ -7,8 +7,9 @@
  * the layers; h_in / h_out carry nothing between layers except the
  * embedding into layer 0 and the head mixer's row out of the last one.
  * The hyper-connection steps run as the backend's fusions where it has
- * them (Vulkan), else on the host over mapped buffers; the n-gram stage
- * runs on the host; the projections go through the backend's kernels.
+ * them (Vulkan), else on the host over mapped buffers (the CPU backends,
+ * Metal), a chunk's tokens spread over the threads; the n-gram stage runs
+ * on the host; the projections go through the backend's kernels.
  *
  * Same math as llama.cpp src/models/qwen4exp.cpp (build_hc_mix,
  * build_hc_combine, build_ple).
@@ -20,6 +21,7 @@
 #include "ple_ngram.h"
 #include "gguf_dequant.h"
 #include "heap.h"
+#include "par.h"
 
 #include <math.h>
 #include <string.h>
@@ -45,13 +47,54 @@ static void grouped_norm(size_t hc, size_t n, float eps, const float *x, const f
     }
 }
 
+/* The host loops' tokens [t0, t1), for geist_par_for: one job for the
+ * three steps, each reading what it needs of it. */
+struct hc_job {
+    size_t       hc, d;
+    float        eps, sc;
+    bool         accumulate;
+    const float *x, *g; /* the step's two inputs; g may be null (hc_scatter) */
+    float       *y;
+};
+
+static void hc_norm_rows(void *ctx, size_t t0, size_t t1) {
+    const struct hc_job *j = ctx;
+    for (size_t t = t0; t < t1; t++)
+        grouped_norm(j->hc, j->d, j->eps, j->x + t * j->hc * j->d, j->g, j->y + t * j->hc * j->d);
+}
+
+static void hc_collapse_rows(void *ctx, size_t t0, size_t t1) {
+    const struct hc_job *j  = ctx;
+    const size_t         hc = j->hc, d = j->d;
+    for (size_t t = t0; t < t1; t++)
+        for (size_t c = 0; c < d; c++) {
+            float acc = 0.0f;
+            for (size_t k = 0; k < hc; k++)
+                acc += j->x[(t * hc + k) * d + c] * sigmoidf(j->g[(t * hc + k) * d + c]);
+            j->y[t * d + c] = acc / (float) hc;
+        }
+}
+
+static void hc_scatter_rows(void *ctx, size_t t0, size_t t1) {
+    const struct hc_job *j  = ctx;
+    const size_t         hc = j->hc, d = j->d;
+    for (size_t t = t0; t < t1; t++)
+        for (size_t k = 0; k < hc; k++) {
+            const float w  = j->g != nullptr ? 2.0f * sigmoidf(j->sc * j->g[t * hc + k]) : 1.0f;
+            float      *rt = j->y + (t * hc + k) * d;
+            for (size_t c = 0; c < d; c++)
+                rt[c] = (j->accumulate ? rt[c] : 0.0f) + w * j->x[t * d + c];
+        }
+}
+
 static float *map_f(struct transformer_layer_forward_ctx *ctx, struct geist_buffer *b) {
     return (float *) ctx->v->buffer_map(b);
 }
 
 /* The three hyper-connection steps: the backend's fusion where it has one
- * (fused->grouped_rmsnorm, hc_collapse, hc_scatter: Vulkan), else these
- * host loops over mapped buffers, the same definitions. */
+ * (fused->grouped_rmsnorm, hc_collapse, hc_scatter: Vulkan), else the
+ * host loops above over mapped buffers, the same definitions, a prefill
+ * chunk's tokens spread over the threads. */
 
 static enum geist_status hc_norm(struct transformer_layer_forward_ctx *ctx,
                                  size_t                                rows,
@@ -71,8 +114,8 @@ static enum geist_status hc_norm(struct transformer_layer_forward_ctx *ctx,
     float       *yp = map_f(ctx, y);
     if (xp == nullptr || g == nullptr || yp == nullptr)
         return GEIST_E_BACKEND;
-    for (size_t t = 0; t < rows; t++)
-        grouped_norm(hc, d, ctx->eps, xp + t * hc * d, g, yp + t * hc * d);
+    struct hc_job job = {.hc = hc, .d = d, .eps = ctx->eps, .x = xp, .g = g, .y = yp};
+    geist_par_for(rows, hc_norm_rows, &job);
     ctx->v->buffer_unmap(y);
     ctx->v->buffer_unmap(w->buffer);
     ctx->v->buffer_unmap(x);
@@ -99,13 +142,8 @@ static enum geist_status hc_collapse(struct transformer_layer_forward_ctx *ctx,
     float       *y = map_f(ctx, out);
     if (gp == nullptr || xp == nullptr || y == nullptr)
         return GEIST_E_BACKEND;
-    for (size_t t = 0; t < seq; t++)
-        for (size_t c = 0; c < d; c++) {
-            float acc = 0.0f;
-            for (size_t k = 0; k < hc; k++)
-                acc += xp[(t * hc + k) * d + c] * sigmoidf(gp[(t * hc + k) * d + c]);
-            y[t * d + c] = acc / (float) hc;
-        }
+    struct hc_job job = {.hc = hc, .d = d, .x = xp, .g = gp, .y = y};
+    geist_par_for(seq, hc_collapse_rows, &job);
     ctx->v->buffer_unmap(out);
     ctx->v->buffer_unmap(x);
     ctx->v->buffer_unmap(gate);
@@ -137,13 +175,9 @@ static enum geist_status hc_scatter(struct transformer_layer_forward_ctx *ctx,
     const float *o  = map_f(ctx, o_buf);
     if (R == nullptr || (inj != nullptr && ip == nullptr) || o == nullptr)
         return GEIST_E_BACKEND;
-    for (size_t t = 0; t < seq; t++)
-        for (size_t k = 0; k < hc; k++) {
-            const float w  = ip != nullptr ? 2.0f * sigmoidf(sc * ip[t * hc + k]) : 1.0f;
-            float      *rt = R + (t * hc + k) * d;
-            for (size_t c = 0; c < d; c++)
-                rt[c] = (accumulate ? rt[c] : 0.0f) + w * o[t * d + c];
-        }
+    struct hc_job job = {
+            .hc = hc, .d = d, .sc = sc, .accumulate = accumulate, .x = o, .g = ip, .y = R};
+    geist_par_for(seq, hc_scatter_rows, &job);
     ctx->v->buffer_unmap(o_buf);
     if (inj != nullptr)
         ctx->v->buffer_unmap(inj);

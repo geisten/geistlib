@@ -364,6 +364,15 @@ struct moe_job {
     enum geist_status gpu_status;
 };
 
+/* The rows one kernel call of `be` takes of m (caps.max_m, 0 = any). The
+ * experts' CPU backend under a model on a GPU gets the GPU's chunk, which
+ * can be past its kernels' row limit; there they compute by the reference
+ * (a 512-row prefill chunk on Metal: the shared expert took 10x as long). */
+static size_t moe_m_cap(const struct geist_backend *be, size_t m) {
+    const size_t cap = be->desc->caps.max_m;
+    return cap > 0 && cap < m ? cap : m;
+}
+
 /* One projection of m rows: the M=1 kernel for a decode step's row, the
  * M>1 kernel otherwise. In a prefill chunk an expert's m is how many of
  * the chunk's tokens chose it, so it changes with the chunking; there one
@@ -379,9 +388,15 @@ static void moe_linear(size_t                     m,
     const bool m1 = m == 1 && (!prefill || w->linear_mN == nullptr);
     if (m1 && w->linear_m1 != nullptr)
         w->linear_m1(x, w, be, y);
-    else if (!m1 && w->linear_mN != nullptr)
-        w->linear_mN(m, x, w, be, y);
-    else
+    else if (!m1 && w->linear_mN != nullptr) {
+        const size_t cap = moe_m_cap(be, m);
+        for (size_t r = 0; r < m; r += cap)
+            w->linear_mN(m - r < cap ? m - r : cap,
+                         x + r * (size_t) w->n_in,
+                         w,
+                         be,
+                         y + r * (size_t) w->n_out);
+    } else
         *ok = false;
 }
 
@@ -512,9 +527,17 @@ static bool moe_expert_rows(const struct moe_job *j, size_t e, size_t row0, size
                 : wg->linear_pair_mN != nullptr && wg->linear_pair_mN == wu->linear_pair_mN);
     if (pair && m1)
         wg->linear_pair_m1(x, wg, wu, j->be, g, u);
-    else if (pair)
-        wg->linear_pair_mN(m, x, wg, wu, j->be, g, u);
-    else {
+    else if (pair) {
+        const size_t cap = moe_m_cap(j->be, m);
+        for (size_t r = 0; r < m; r += cap)
+            wg->linear_pair_mN(m - r < cap ? m - r : cap,
+                               x + r * j->d,
+                               wg,
+                               wu,
+                               j->be,
+                               g + r * j->inter,
+                               u + r * j->inter);
+    } else {
         moe_linear(m, j->prefill, x, wg, j->be, g, &ok);
         moe_linear(m, j->prefill, x, wu, j->be, u, &ok);
     }
