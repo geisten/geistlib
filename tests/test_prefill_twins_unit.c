@@ -230,7 +230,7 @@ int main(void) {
     for (size_t i = 0; i < sizeof models / sizeof models[0]; i++) {
         const size_t vocab = models[i].vocab;
         for (size_t k = 0; k < sizeof kvs / sizeof kvs[0]; k++) {
-            char what[128];
+            char what[256];
             snprintf(what,
                      sizeof what,
                      "%s, KV %s: both runs complete",
@@ -276,7 +276,7 @@ int main(void) {
                     (mm == 0 ? twins.chunks == 5 : twins.chunks >= 5) && alone.chunks == 0, what);
         }
         {
-            char       what[128];
+            char       what[256];
             const bool ok = script(&models[i].g, vocab, be, nullptr, GEIST_KV_INT8, 0, &alone) &&
                             script(&models[i].g, vocab, be, be2, GEIST_KV_INT8, 0, &twins);
             /* The twins attend over the rows as computed, the load backend
@@ -310,7 +310,7 @@ int main(void) {
         }
         if (gpu == nullptr)
             continue;
-        char       what[128];
+        char       what[256];
         const bool ok    = script(&models[i].g, vocab, be, nullptr, GEIST_KV_FP32, 0, &alone) &&
                            script(&models[i].g, vocab, be, gpu, GEIST_KV_FP32, 0, &twins);
         double     worst = 0.0;
@@ -387,7 +387,7 @@ int main(void) {
             const double d = rel_l2(models[q].vocab, twins.logits[j], alone.logits[j]);
             worst          = d > worst ? d : worst;
         }
-        char what[128];
+        char what[256];
         snprintf(what,
                  sizeof what,
                  "auto, qwen4exp: CPU with twins, rel L2 %.2e <= 1e-4, %lu chunks of 5",
