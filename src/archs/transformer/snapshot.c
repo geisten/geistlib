@@ -5,7 +5,8 @@
  *
  * A snapshot is the complete decoding state of one session as a flat byte
  * image: the attention layers' KV rows [0, kv_len), every Gated-DeltaNet
- * layer's conv and recurrent state, the pending next-token logits and the
+ * layer's conv and recurrent state, qwen4exp's n-gram conv history (the
+ * ring and the position of each of its rows), the pending next-token logits and the
  * bookkeeping around them (kv_len, the pinned prefix, a decode_step whose
  * forward is still owed, the sampler RNG) and the token at each position,
  * which the repetition penalties look back over (#695). Restoring it into any session
@@ -39,8 +40,9 @@
 
 #include <string.h>
 
-constexpr uint32_t SNAP_MAGIC   = 0x504E5347u; /* "GSNP" */
-constexpr uint32_t SNAP_VERSION = 3; /* 2: the token history (#695); 3: INT4 K at INT8 (#53) */
+constexpr uint32_t SNAP_MAGIC = 0x504E5347u; /* "GSNP" */
+/* 2: the token history (#695); 3: INT4 K at INT8 (#53); 4: the n-gram ring */
+constexpr uint32_t SNAP_VERSION = 4;
 
 /* Flags in snap_header.flags. */
 constexpr uint32_t SNAP_LOGITS_VALID      = 1u << 0;
@@ -116,6 +118,15 @@ static void dn_state_floats(const struct transformer_arch_state *st, size_t *con
     return GEIST_OK;
 }
 
+/* Bytes of the n-gram ring and its positions (qwen4exp); 0 without one. */
+static size_t ple_ring_bytes(const struct transformer_arch_session *sess) {
+    const struct transformer_arch_state *st = sess->model;
+    return sess->ple_ring == nullptr
+                   ? 0
+                   : sess->ple_ring_n *
+                             (st->config.hc * st->d_model * sizeof(float) + sizeof(int64_t));
+}
+
 /* Total image size for `kv_len` cached positions, with or without logits.
  * True on overflow. */
 [[nodiscard]] static bool
@@ -148,7 +159,8 @@ snap_bytes(const struct transformer_arch_session *sess, size_t kv_len, bool logi
         }
     }
     size_t hist;
-    if (ckd_mul(&hist, kv_len, sizeof(geist_token_t)) || ckd_add(&total, total, hist)) {
+    if (ckd_mul(&hist, kv_len, sizeof(geist_token_t)) || ckd_add(&total, total, hist) ||
+        ckd_add(&total, total, ple_ring_bytes(sess))) {
         return true;
     }
     *out = total;
@@ -221,6 +233,19 @@ snap_bytes(const struct transformer_arch_session *sess, size_t kv_len, bool logi
             memcpy(sess->tok_hist, p, kv_len * sizeof(geist_token_t));
         } else {
             memcpy(p, sess->tok_hist, kv_len * sizeof(geist_token_t));
+        }
+    }
+    /* The n-gram stage's conv history: host memory too, last. */
+    if (s == GEIST_OK && sess->ple_ring != nullptr) {
+        p += kv_len * sizeof(geist_token_t);
+        const size_t rows = sess->ple_ring_n * st->config.hc * st->d_model * sizeof(float);
+        const size_t pos  = sess->ple_ring_n * sizeof(int64_t);
+        if (to_device) {
+            memcpy(sess->ple_ring, p, rows);
+            memcpy(sess->ple_ring_pos, p + rows, pos);
+        } else {
+            memcpy(p, sess->ple_ring, rows);
+            memcpy(p + rows, sess->ple_ring_pos, pos);
         }
     }
     return s;

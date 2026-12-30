@@ -493,6 +493,30 @@ int main(void) {
                                                  .tok        = &v}),
              v.n_tok,
              true},
+            /* The n-gram stage's conv history is state too (three and six
+             * positions back): a restore into another session brings it. */
+            {"qwen4exp",
+             mf_qwen35_gguf(&(struct mf_qwen35) {.layers     = 4,
+                                                 .interval   = 4,
+                                                 .d_model    = 64,
+                                                 .heads      = 4,
+                                                 .kv_heads   = 2,
+                                                 .head_dim   = 16,
+                                                 .rope_dims  = 8,
+                                                 .ffn        = 64,
+                                                 .dn_k_heads = 2,
+                                                 .dn_v_heads = 4,
+                                                 .dn_head_k  = 16,
+                                                 .dn_head_v  = 16,
+                                                 .dn_conv    = 4,
+                                                 .seed       = 3,
+                                                 .tok        = &v,
+                                                 .experts    = 8,
+                                                 .used       = 2,
+                                                 .hc         = 2,
+                                                 .hc_rank    = 4}),
+             v.n_tok,
+             true},
     };
     constexpr size_t N_MODELS = sizeof models / sizeof models[0];
     int              fails = 0, ran = 0;
