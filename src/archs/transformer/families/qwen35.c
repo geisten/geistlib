@@ -878,6 +878,19 @@ static bool populate_layers_qwen4exp(struct transformer_arch_state *st) {
 [[nodiscard]] static enum geist_status qwen4exp_wire_layer(struct transformer_arch_state    *st,
                                                            struct gguf_ctx                  *gguf,
                                                            struct transformer_layer_weights *L) {
+    /* ponytail: "auto" keeps this family on the CPU. A session cannot
+     * prefill on the card and decode on the CPU yet, and Metal's decode
+     * step is under half the CPU's (12 against 27 tok/s, Bonsai-3 on an M1
+     * Max). Naming the backend runs it there. Goes once a session can
+     * change backend between the two. */
+    if (st->backend->auto_cpu) {
+        geist_backend_set_error(st->backend,
+                                GEIST_E_UNSUPPORTED,
+                                "qwen4exp: decode is faster on the CPU; name the backend to "
+                                "run it on %s",
+                                st->backend->desc->name);
+        return GEIST_E_UNSUPPORTED;
+    }
     enum geist_status s = q4x_wire_mixer(st, gguf, L, "attn", 0);
     if (s == GEIST_OK)
         s = q4x_wire_mixer(st, gguf, L, "ffn", 1);

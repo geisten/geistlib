@@ -6,4 +6,6 @@
   against 159 on `cpu_neon`; a decode step waits for the card at every host
   stage and is slower than the CPU's (12.0 against 27.0 tok/s), and a
   session cannot change backend between the two
-  (`benchmark/results/BONSAI3_QWEN4_PARITY.md`).
+  (`benchmark/results/BONSAI3_QWEN4_PARITY.md`). The backend `"auto"`
+  therefore keeps the model on the CPU as before; name `metal` to run it
+  there.
