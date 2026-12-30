@@ -710,6 +710,11 @@ struct transformer_arch_session {
     size_t                           twin_valid;
 };
 
+/* Layer L has a KV cache of its own: attention that shares none. */
+static inline bool transformer_layer_owns_kv(const struct transformer_layer_weights *L) {
+    return !L->is_kv_shared && L->mixer != GEIST_MIXER_DELTANET;
+}
+
 struct transformer_runtime_flags {
     bool bitnet_sub_ln_enabled;
     bool dump_act_sparsity;
@@ -833,6 +838,10 @@ struct transformer_arch_state {
      * every expert is resolved here and runs here unless moe_gpu holds a
      * copy (#78 phase 3). nullptr on a CPU backend. */
     struct geist_backend *moe_cpu;
+    /* Twins of a model on a CPU backend (GEIST_SPLIT_PREFILL): moe_cpu is
+     * that backend and the experts' resolved weights are copies of its
+     * entries, neither owned. */
+    bool moe_borrowed;
     /* The hot-expert budget (moe_gpu.c, #245 follow-up): it leaves room for
      * moe_sessions sessions (geist_session_opts.batch_sessions at load, at
      * least 1), each with moe_session_kv_bytes of KV at max_seq_len. */

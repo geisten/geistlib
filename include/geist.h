@@ -398,6 +398,13 @@ struct geist_session_opts {
     struct geist_backend *split_backend;
     size_t                split_layers;
 #define GEIST_SPLIT_AUTO SIZE_MAX /* @stability EXPERIMENTAL, see split_layers */
+/* @stability EXPERIMENTAL
+ * split_layers == GEIST_SPLIT_PREFILL: no layer leaves the load backend,
+ * which must be a CPU backend; split_backend holds a copy of every layer
+ * and runs the prefill chunks of GEIST_OFFLOAD_M_MIN rows or more (default
+ * 64), the session's state passing between the two (docs/OFFLOAD.md).
+ * Decode steps and smaller chunks run on the load backend. */
+#define GEIST_SPLIT_PREFILL (SIZE_MAX - 1)
 
     /* @stability EXPERIMENTAL — sessions the caller will keep at once, e.g.
      * the n of geist_session_decode_batch. Read only at model load. A

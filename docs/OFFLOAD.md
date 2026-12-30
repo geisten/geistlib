@@ -37,9 +37,37 @@ the GPU, while decode and smaller chunks retain the original split.
 
 The twin cache must be current before a chunk can use it. New K/V rows from
 GPU prefill are appended through the home cache's own quantization and
-rotation; CPU steps mirror rows into the twin cache where it is current.
+rotation. With a dense home cache (FP32 or F16) the rows the CPU steps
+added are copied into the twin cache when the next chunk wants the twins;
+a quantized home cache cannot give its rows back, so there each CPU step
+mirrors its own while the twin cache is current.
 The session owns the twin cache and transfer buffers. See
 [Architecture: layer split](ARCHITECTURE.md#layer-split-across-two-backends).
+
+### Prefill twins without a layer split
+
+`split_layers = GEIST_SPLIT_PREFILL` keeps every layer on the load backend,
+which must be a CPU backend, and binds twins of all of them on
+`split_backend`. Prefill chunks of `GEIST_OFFLOAD_M_MIN` rows or more
+(default 64) run on the twins; decode steps and smaller chunks run on the
+CPU. This is for models whose decode step is faster on the CPU while a
+large chunk is faster on the GPU, on unified memory too
+(Ternary-Bonsai-3-35B-A3B on an M1 Max: 512 tokens at 229 to 233 tok/s
+against 143 to 156 on `cpu_neon` alone, decode unchanged).
+
+What a session keeps beside its K/V rows passes between the two: before a
+chunk on the twins every DeltaNet layer's conv and recurrent state, the
+tokens the n-gram hash reads and `qwen4exp`'s n-gram conv history go there,
+and after it they come back. The CPU session holds the truth between
+chunks, so resets, rewinds and snapshot restores need nothing more.
+
+The twins of a mixture of experts on a GPU run their experts on the load
+backend's CPU kernels from the weights it resolved: the experts exist once.
+A session's default chunk is the twins' (512 rows on Metal).
+
+Not supported: per-layer embeddings (Gemma), shared KV caches, MTP blocks,
+AWQ scales and a residual rotated end to end (`prism.hadamard` over more
+than the experts); the load fails with `GEIST_E_UNSUPPORTED`.
 
 ## Vulkan weight streaming
 
@@ -91,7 +119,8 @@ FP32 cache exercise the split plumbing with byte-identical output in
 Adaptive expert eviction, a dedicated SSD tier and multi-GPU expert splitting
 are not implemented. Expert pruning or merging is an offline model
 transformation, not a load-time placement decision. Unified-memory devices
-have no PCIe weight transfer to hide.
+have no PCIe weight transfer to hide: there the twins pay only where the
+two backends differ in speed by chunk size.
 
 Cold experts are not stored in a lower precision than hot ones: in the
 measurement the quality bar held only for a small share of the selections,

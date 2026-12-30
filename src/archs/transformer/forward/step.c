@@ -248,6 +248,70 @@ void transformer_kivi_pin_restore(struct transformer_arch_session *sess) {
     return d != nullptr && s != nullptr ? GEIST_OK : GEIST_E_BACKEND;
 }
 
+/* Offload: what a session keeps beside its KV rows, from `src` to `dst`,
+ * the session on the load backend and the one on its twins in either
+ * order: every DeltaNet layer's conv and recurrent state, the n-gram
+ * stage's ring (qwen4exp) and the tokens of the first n_tok positions the
+ * n-gram hash reads. The load backend's session holds the truth between
+ * chunks: before a chunk on the twins it goes there, after it comes back,
+ * so decode steps, resets, rewinds and restores need no mirror. */
+[[nodiscard]] static enum geist_status twin_state_xfer(struct transformer_arch_session *dst,
+                                                       struct transformer_arch_session *src,
+                                                       size_t                           n_tok) {
+    const struct transformer_arch_state *st    = dst->model;
+    const size_t                         key   = st->config.dn_n_k_heads * st->config.dn_head_k;
+    const size_t                         value = st->config.dn_n_v_heads * st->config.dn_head_v;
+    const size_t                         conv_n =
+            st->config.dn_conv_kernel > 0 ? (st->config.dn_conv_kernel - 1) * (2 * key + value) : 0;
+    const size_t      s_n = st->config.dn_n_v_heads * st->config.dn_head_k * st->config.dn_head_v;
+    void             *raw = nullptr;
+    enum geist_status s   = GEIST_OK;
+    for (size_t li = st->layer_lo; s == GEIST_OK && li < st->n_layers; li++) {
+        if (st->layers[li].mixer != GEIST_MIXER_DELTANET) {
+            continue;
+        }
+        /* A fresh layer's state is zeros whatever its buffers hold: the
+         * mark where `dst` keeps one, else the zeros themselves. */
+        const bool fresh = src->dn_fresh != nullptr && src->dn_fresh[li];
+        if (fresh && dst->dn_fresh != nullptr) {
+            dst->dn_fresh[li] = true;
+            continue;
+        }
+        if (raw == nullptr) {
+            raw = heap_alloc_n_aligned(conv_n > s_n ? conv_n : s_n, sizeof(float), 64);
+            if (raw == nullptr) {
+                return GEIST_E_OOM;
+            }
+        }
+        struct geist_buffer *const from[] = {src->dn_conv_state[li], src->dn_S[li]};
+        struct geist_buffer *const to[]   = {dst->dn_conv_state[li], dst->dn_S[li]};
+        const size_t               n[]    = {conv_n * sizeof(float), s_n * sizeof(float)};
+        for (size_t b = 0; b < 2 && s == GEIST_OK; b++) {
+            if (fresh) {
+                memset(raw, 0, n[b]);
+            } else {
+                s = transformer_buffer_xfer(src->model->backend, from[b], n[b], raw, false);
+            }
+            if (s == GEIST_OK) {
+                s = transformer_buffer_xfer(dst->model->backend, to[b], n[b], raw, true);
+            }
+        }
+        if (s == GEIST_OK && dst->dn_fresh != nullptr) {
+            dst->dn_fresh[li] = false;
+        }
+    }
+    safe_free(&raw);
+    if (s == GEIST_OK && src->tok_hist != nullptr && dst->tok_hist != nullptr) {
+        memcpy(dst->tok_hist, src->tok_hist, n_tok * sizeof *dst->tok_hist);
+    }
+    if (s == GEIST_OK && src->ple_ring != nullptr && dst->ple_ring != nullptr) {
+        const size_t wide = st->config.hc * st->d_model;
+        memcpy(dst->ple_ring, src->ple_ring, src->ple_ring_n * wide * sizeof(float));
+        memcpy(dst->ple_ring_pos, src->ple_ring_pos, src->ple_ring_n * sizeof *src->ple_ring_pos);
+    }
+    return s;
+}
+
 /* Offload (#78): a prefill chunk of the load-backend layers on their
  * twins. The split stage's layers and then the twins' run on the split
  * backend in one batch, the hidden rows passing on the device; after each
@@ -271,28 +335,42 @@ void transformer_kivi_pin_restore(struct transformer_arch_session *sess) {
     const size_t                     bytes = seq * st->d_model * sizeof(float);
     const size_t                     esz   = tw->kv_f16_enabled ? sizeof(uint16_t) : sizeof(float);
 
-    sub->kv_len         = sess->kv_len;
     tw->kv_len          = sess->kv_len;
     enum geist_status s = transformer_buffer_xfer(st->backend, in, bytes, sess->split_rows, false);
+    if (s == GEIST_OK) {
+        s = twin_state_xfer(tw, sess, q_position + seq);
+    }
     const enum geist_parallel_region region = GEIST_REGION_PREFILL_BATCH;
     const int                        region_tok =
             gv->parallel_region_begin != nullptr ? gv->parallel_region_begin(gbe, region) : 0;
+    /* The embedding's rows to the split backend: into the split stage,
+     * whose layers come first, or straight into the twins' (no stage:
+     * GEIST_SPLIT_PREFILL). */
     if (s == GEIST_OK) {
-        s = transformer_buffer_xfer(gbe, sub->scratch_h_a, bytes, sess->split_rows, true);
+        s = transformer_buffer_xfer(gbe,
+                                    sub != nullptr ? sub->scratch_h_a : tw->scratch_h_a,
+                                    bytes,
+                                    sess->split_rows,
+                                    true);
     }
-    struct geist_buffer *h_in = sub->scratch_h_a, *h_out = sub->scratch_h_b;
-    for (size_t li = sub->model->layer_lo; s == GEIST_OK && li < sub->model->layer_hi; li++) {
-        s = transformer_forward_one_layer(
-                sub, (int) li, q_position, seq, /* advance_kv = */ false, h_in, nullptr, h_out);
-        struct geist_buffer *tmp = h_in;
-        h_in                     = h_out;
-        h_out                    = tmp;
+    struct geist_buffer *h_in = tw->scratch_h_a, *h_out = tw->scratch_h_b;
+    if (sub != nullptr) {
+        sub->kv_len = sess->kv_len;
+        h_in        = sub->scratch_h_a;
+        h_out       = sub->scratch_h_b;
+        for (size_t li = sub->model->layer_lo; s == GEIST_OK && li < sub->model->layer_hi; li++) {
+            s = transformer_forward_one_layer(
+                    sub, (int) li, q_position, seq, /* advance_kv = */ false, h_in, nullptr, h_out);
+            struct geist_buffer *tmp = h_in;
+            h_in                     = h_out;
+            h_out                    = tmp;
+        }
+        if (s == GEIST_OK) {
+            s = stage_copy(gbe, tw->scratch_h_a, 0, h_in, 0, bytes);
+        }
+        h_in  = tw->scratch_h_a;
+        h_out = tw->scratch_h_b;
     }
-    if (s == GEIST_OK) {
-        s = stage_copy(gbe, tw->scratch_h_a, 0, h_in, 0, bytes);
-    }
-    h_in        = tw->scratch_h_a;
-    h_out       = tw->scratch_h_b;
     size_t slot = 0; /* byte offset of the layer's K slot in twin_kv_io */
     for (size_t li = tst->layer_lo; s == GEIST_OK && li < st->n_layers; li++) {
         s = transformer_forward_one_layer(
@@ -300,9 +378,12 @@ void transformer_kivi_pin_restore(struct transformer_arch_session *sess) {
         struct geist_buffer *tmp = h_in;
         h_in                     = h_out;
         h_out                    = tmp;
-        const size_t kv_out      = st->layers[li].kv_out;
-        const size_t row         = kv_out * esz;
-        const size_t span        = seq * kv_out * sizeof(float);
+        if (!transformer_layer_owns_kv(&st->layers[li])) {
+            continue;
+        }
+        const size_t kv_out = st->layers[li].kv_out;
+        const size_t row    = kv_out * esz;
+        const size_t span   = seq * kv_out * sizeof(float);
         if (s == GEIST_OK) {
             s = stage_copy(
                     gbe, sess->twin_kv_io, slot, tw->k_cache[li], q_position * row, seq * row);
@@ -333,6 +414,9 @@ void transformer_kivi_pin_restore(struct transformer_arch_session *sess) {
     }
     slot = 0;
     for (size_t li = tst->layer_lo; s == GEIST_OK && li < st->n_layers; li++) {
+        if (!transformer_layer_owns_kv(&st->layers[li])) {
+            continue;
+        }
         const size_t n    = seq * st->layers[li].kv_out;
         float       *k    = (float *) (kv + slot);
         float       *vrow = (float *) (kv + slot + n * sizeof(float));
@@ -353,7 +437,7 @@ void transformer_kivi_pin_restore(struct transformer_arch_session *sess) {
     if (kv != nullptr) {
         gv->buffer_unmap(sess->twin_kv_io);
     }
-    return s;
+    return s == GEIST_OK ? twin_state_xfer(sess, tw, q_position + seq) : s;
 }
 
 /* Offload (#78): layer li's K/V rows of this step, which the load backend
@@ -382,10 +466,79 @@ static size_t load_m_cap(const struct transformer_arch_state *st) {
     return c != 0 ? c : SIZE_MAX;
 }
 
+/* The load backend's cache holds the rows as the attention produced them
+ * (FP32 or F16, not rotated): the twins' cache can be brought up to date
+ * from it whenever a chunk wants the twins, so the steps on the load
+ * backend mirror nothing. A quantized cache cannot give its rows back:
+ * there each step mirrors its own (mirror_kv_rows). */
+static bool twin_lazy(const struct transformer_arch_session *sess) {
+    return !sess->kv_int8_enabled && !sess->kv_kivi_enabled && !sess->kv_int4_packed_enabled &&
+           !sess->kv_rot_enabled && sess->kv_sim_qbits == 0;
+}
+
 static bool
 offload_takes(const struct transformer_arch_session *sess, size_t q_position, size_t seq) {
     return sess->twin_sess != nullptr && seq >= sess->model->offload->m_min &&
-           q_position <= sess->twin_valid;
+           (q_position <= sess->twin_valid || twin_lazy(sess));
+}
+
+/* Offload: the K/V rows [twin_valid, upto) of the load backend's cache into
+ * the twins' (twin_lazy), one append a layer. */
+[[nodiscard]] static enum geist_status twin_catch_up(struct transformer_arch_session *sess,
+                                                     size_t                           upto) {
+    const struct transformer_arch_state *st   = sess->model;
+    const struct geist_backend_vtbl     *v    = st->backend->desc->vtbl;
+    const size_t                         from = sess->twin_valid;
+    if (upto <= from) {
+        return GEIST_OK;
+    }
+    const size_t      n   = upto - from;
+    void             *raw = nullptr;
+    enum geist_status s   = GEIST_OK;
+    for (size_t li = st->layer_lo; s == GEIST_OK && li < st->n_layers; li++) {
+        if (!transformer_layer_owns_kv(&st->layers[li])) {
+            continue;
+        }
+        const size_t   kv_out = st->layers[li].kv_out, elems = n * kv_out;
+        const uint8_t *k  = (const uint8_t *) v->buffer_map(sess->k_cache[li]);
+        const uint8_t *vr = (const uint8_t *) v->buffer_map(sess->v_cache[li]);
+        if (k == nullptr || vr == nullptr) {
+            s = GEIST_E_BACKEND; /* the backend said why */
+        } else if (!sess->kv_f16_enabled) {
+            s = transformer_kv_store_rows(sess->twin_sess,
+                                          (int) li,
+                                          from,
+                                          n,
+                                          (const float *) (k + from * kv_out * sizeof(float)),
+                                          (const float *) (vr + from * kv_out * sizeof(float)));
+        } else {
+            safe_free(&raw); /* kv_out is the layer's */
+            raw = heap_alloc_n_aligned(2 * elems, sizeof(float), 64);
+            if (raw == nullptr) {
+                s = GEIST_E_OOM;
+            } else {
+                float          *kf = raw, *vf = kf + elems;
+                const uint16_t *k16 = (const uint16_t *) k + from * kv_out;
+                const uint16_t *v16 = (const uint16_t *) vr + from * kv_out;
+                for (size_t i = 0; i < elems; i++) {
+                    kf[i] = fp16_to_fp32(k16[i]);
+                    vf[i] = fp16_to_fp32(v16[i]);
+                }
+                s = transformer_kv_store_rows(sess->twin_sess, (int) li, from, n, kf, vf);
+            }
+        }
+        if (k != nullptr) {
+            v->buffer_unmap(sess->k_cache[li]);
+        }
+        if (vr != nullptr) {
+            v->buffer_unmap(sess->v_cache[li]);
+        }
+    }
+    safe_free(&raw);
+    if (s == GEIST_OK) {
+        sess->twin_valid = upto;
+    }
+    return s;
 }
 
 size_t transformer_prefill_chunk(const struct transformer_arch_session *sess,
@@ -478,8 +631,10 @@ static enum geist_status rows_to_front(struct transformer_arch_session *sess,
      * where that starts. */
     if (sess->twin_sess != nullptr) {
         if (offload_takes(sess, q_position, seq)) {
-            const enum geist_status os =
-                    run_offload_chunk(sess, q_position, seq, initial_h_buf, out_h_buf);
+            enum geist_status os = twin_catch_up(sess, q_position);
+            if (os == GEIST_OK) {
+                os = run_offload_chunk(sess, q_position, seq, initial_h_buf, out_h_buf);
+            }
             sess->twin_valid = os == GEIST_OK ? q_position + seq : 0;
             if (os == GEIST_OK) {
                 atomic_fetch_add_explicit(&st->offload->chunks, 1, memory_order_relaxed);
@@ -490,9 +645,11 @@ static enum geist_status rows_to_front(struct transformer_arch_session *sess,
          * twins' cache is current keep it current: each layer's new K/V
          * rows go there too (mirror_kv_rows), so the next prompt (a chat's
          * next turn) can run on the twins again. */
-        mirror = q_position <= sess->twin_valid;
-        if (mirror) {
-            sess->twin_valid = q_position; /* raised again once every layer is mirrored */
+        mirror = q_position <= sess->twin_valid && !twin_lazy(sess);
+        if (q_position < sess->twin_valid || mirror) {
+            /* The twins' rows from here on are another sequence's; with
+             * the mirror, raised again once every layer is mirrored. */
+            sess->twin_valid = q_position;
         }
         /* An offloaded session's chunk may exceed what the load backend's
          * kernels take; transformer_prefill_chunk keeps its own chunks below
@@ -618,7 +775,7 @@ static enum geist_status rows_to_front(struct transformer_arch_session *sess,
                                                             h_in,
                                                             layer_ple_buf,
                                                             h_out);
-        if (s == GEIST_OK && mirror) {
+        if (s == GEIST_OK && mirror && transformer_layer_owns_kv(&st->layers[li])) {
             s = mirror_kv_rows(sess, li, q_position, seq);
         }
         if (s != GEIST_OK) {
