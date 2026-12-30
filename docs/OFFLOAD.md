@@ -48,12 +48,25 @@ The session owns the twin cache and transfer buffers. See
 
 `split_layers = GEIST_SPLIT_PREFILL` keeps every layer on the load backend,
 which must be a CPU backend, and binds twins of all of them on
-`split_backend`. Prefill chunks of `GEIST_OFFLOAD_M_MIN` rows or more
-(default 64) run on the twins; decode steps and smaller chunks run on the
-CPU. This is for models whose decode step is faster on the CPU while a
-large chunk is faster on the GPU, on unified memory too
-(Ternary-Bonsai-3-35B-A3B on an M1 Max: 512 tokens at 229 to 233 tok/s
-against 143 to 156 on `cpu_neon` alone, decode unchanged).
+`split_backend`. Prefill chunks from a threshold of rows on run on the
+twins; decode steps and smaller chunks run on the CPU. This is for models
+whose decode step is faster on the CPU while a large chunk is faster on
+the GPU, on unified memory too (Ternary-Bonsai-3-35B-A3B on an M1 Max: 512
+tokens at 252 to 261 tok/s against 164 on `cpu_neon` alone, decode 27.0
+tok/s on both). `geist_backend_create("auto")` sets this up by itself for
+the families that need it (`qwen4exp`; [API contract](API_CONTRACT.md#what-auto-picks)).
+
+The threshold is measured. A chunk costs each backend a fixed part and a
+part per row, the GPU's fixed part being the larger and its part per row
+the smaller; the first load times 16 and 96 rows on each, takes the row
+count where the two lines cross and adds a tenth, so a tie stays on the
+CPU (Bonsai-3, M1 Max: 122 rows; 64 rows are 23 % faster on the CPU, 128
+rows 9 % faster on Metal). That costs the first load about four seconds
+on that model. The result is kept in `$XDG_CACHE_HOME/geist/offload/` (or
+`~/.cache/geist/offload/`), one file per model, pair of backends and
+kernel generation, and read by later loads; no file is read or written
+with `CI` set. Where the GPU's rows cost as much as the CPU's the twins
+are dropped at load. `GEIST_OFFLOAD_M_MIN=<rows>` skips the measurement.
 
 What a session keeps beside its K/V rows passes between the two: before a
 chunk on the twins every DeltaNet layer's conv and recurrent state, the

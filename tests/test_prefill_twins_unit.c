@@ -29,6 +29,13 @@
  * same top-1 after every step and logits within 1e-4 relative L2 (GPU
  * kernels are not bit-exact with the CPU's).
  *
+ * Without GEIST_OFFLOAD_M_MIN the threshold is measured at the first load
+ * and kept in the cache directory: the script is byte-identical whatever
+ * comes out, and the file is there for the next load.
+ *
+ * "auto" (where it picks a GPU: Metal): a qwen4exp model loads on the CPU
+ * backend with that GPU as its twins, a qwen35 on the GPU as before.
+ *
  * Refused: a load backend that is not a CPU backend (INVALID_ARG).
  */
 #include "test_helpers.h"
@@ -41,6 +48,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <dirent.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -282,6 +290,82 @@ int main(void) {
                  twins.chunks);
         fails += geist_expect(ok && top && worst <= 1e-4 && twins.chunks == 5, what);
     }
+    /* The measured threshold: byte-identical, and cached. */
+    {
+        char        tmp[]      = "/tmp/geist-twins-XXXXXX", dir[64];
+        const bool  have       = mkdtemp(tmp) != nullptr;
+        const char *ci         = getenv("CI");
+        char        ci_was[64] = "";
+        if (ci != nullptr)
+            snprintf(ci_was, sizeof ci_was, "%s", ci);
+        unsetenv("GEIST_OFFLOAD_M_MIN");
+        unsetenv("CI");                            /* the cache is off under CI */
+        setenv("GEIST_MOE_PROFILE_CACHE", "0", 1); /* nothing else into tmp */
+        setenv("XDG_CACHE_HOME", tmp, 1);
+        const size_t q = sizeof models / sizeof models[0] - 1; /* qwen4exp */
+        const bool ok = have &&
+                        script(&models[q].g, models[q].vocab, be, nullptr, GEIST_KV_FP32, &alone) &&
+                        script(&models[q].g, models[q].vocab, be, be2, GEIST_KV_FP32, &twins);
+        bool       same = ok && memcmp(alone.tok, twins.tok, sizeof alone.tok) == 0;
+        for (size_t j = 0; j < N_MARKS; j++)
+            same = same &&
+                   memcmp(alone.logits[j], twins.logits[j], models[q].vocab * sizeof(float)) == 0;
+        fails += geist_expect(same, "measured threshold: byte-identical with twins");
+        snprintf(dir, sizeof dir, "%s/geist/offload", tmp);
+        size_t         files = 0;
+        DIR           *d     = opendir(dir);
+        struct dirent *e;
+        while (d != nullptr && (e = readdir(d)) != nullptr) {
+            char path[512];
+            snprintf(path, sizeof path, "%s/%s", dir, e->d_name);
+            if (e->d_name[0] != '.') {
+                files++;
+                remove(path);
+            }
+        }
+        if (d != nullptr)
+            closedir(d);
+        fails += geist_expect(files == 1, "measured threshold: one cache file written");
+        rmdir(dir);
+        snprintf(dir, sizeof dir, "%s/geist", tmp);
+        rmdir(dir);
+        rmdir(tmp);
+        setenv("GEIST_OFFLOAD_M_MIN", "8", 1);
+        if (ci_was[0] != '\0')
+            setenv("CI", ci_was, 1);
+    }
+    /* "auto": the family that decodes on the CPU gets it with twins. */
+    struct geist_backend *aut = nullptr;
+    if (gpu != nullptr && getenv("GEIST_BACKEND") == nullptr &&
+        geist_backend_create("auto", nullptr, nullptr, &aut) == GEIST_OK &&
+        strcmp(geist_backend_name(aut), "metal") == 0) {
+        const size_t q = sizeof models / sizeof models[0] - 1;
+        const bool ok = script(&models[q].g, models[q].vocab, be, nullptr, GEIST_KV_FP32, &alone) &&
+                        script(&models[q].g, models[q].vocab, aut, nullptr, GEIST_KV_FP32, &twins);
+        double     worst = 0.0;
+        for (size_t j = 0; ok && j < N_MARKS; j++) {
+            const double d = rel_l2(models[q].vocab, twins.logits[j], alone.logits[j]);
+            worst          = d > worst ? d : worst;
+        }
+        char what[128];
+        snprintf(what,
+                 sizeof what,
+                 "auto, qwen4exp: CPU with twins, rel L2 %.2e <= 1e-4, %lu chunks of 5",
+                 worst,
+                 twins.chunks);
+        fails += geist_expect(ok && worst <= 1e-4 && twins.chunks == 5, what);
+        struct geist_model *m4 = nullptr, *m35 = nullptr;
+        const bool          loaded =
+                geist_model_load_from_memory(models[q].g.b, models[q].g.n, aut, &m4) == GEIST_OK &&
+                geist_model_load_from_memory(models[1].g.b, models[1].g.n, aut, &m35) == GEIST_OK;
+        fails += geist_expect(loaded && strncmp(geist_model_backend_name(m4), "cpu_", 4) == 0,
+                              "auto, qwen4exp: the model's backend is the CPU's");
+        fails += geist_expect(loaded && strcmp(geist_model_backend_name(m35), "metal") == 0,
+                              "auto, qwen35: on the GPU as before");
+        geist_model_destroy(m4);
+        geist_model_destroy(m35);
+    }
+    geist_backend_destroy(aut);
     /* The load backend must be a CPU backend. */
     if (gpu != nullptr) {
         const struct geist_session_opts opts = {.split_backend = be,

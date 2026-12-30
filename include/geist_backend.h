@@ -1505,6 +1505,11 @@ struct geist_backend {
      * (GEIST_E_OOM) retries on that CPU backend (docs/API_CONTRACT.md).
      * Explicit names never set it. */
     bool auto_cpu;
+    /* Set by the load this backend refused with GEIST_E_UNSUPPORTED when
+     * auto_cpu is set and the model wants the CPU backend with this one as
+     * its prefill twins (GEIST_SPLIT_PREFILL); the engine's retry reads
+     * and clears it. */
+    bool auto_twins;
     /* The opts this backend was created with (zeroed for nullptr, which
      * every backend reads the same), for that CPU backend. */
     struct geist_backend_opts opts;

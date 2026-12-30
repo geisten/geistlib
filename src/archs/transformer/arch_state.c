@@ -35,6 +35,8 @@
 #include "ptqtp_awq.h"
 #include "env.h"
 #include "hw_probe.h"
+#include "cache_dir.h"
+#include "clock.h"
 
 #include <geist.h>
 #include <geist_backend.h>
@@ -1490,6 +1492,19 @@ static void moe_borrow(struct transformer_arch_state       *st,
     }
     st->layer_lo = lo;
     st->layer_hi = hi < st->n_layers ? hi : st->n_layers;
+    /* Before any weight is read: the GPU "auto" picked hands a family that
+     * decodes faster on the CPU back, to become its prefill twins there
+     * (the engine's retry, model.c). */
+    if (be->auto_cpu && home == nullptr && !split_stage && lo == 0 && st->family->decode_on_cpu) {
+        be->auto_twins = true;
+        geist_backend_set_error(be,
+                                GEIST_E_UNSUPPORTED,
+                                "%s decodes on the CPU; %s takes its large prefill chunks",
+                                st->family->name,
+                                be->desc->name);
+        transformer_state_destroy(st);
+        return GEIST_E_UNSUPPORTED;
+    }
     if (split_stage || lo > 0) {
         gs = split_supported(be, gguf, st, opts, home != nullptr && lo == 0);
         if (gs != GEIST_OK) {
@@ -1891,12 +1906,14 @@ offload_m_min(const struct transformer_arch_state *st, struct geist_backend *sbe
     if (geist_parse_long(getenv("GEIST_OFFLOAD_M_MIN"), &v) && v >= 0) {
         return (size_t) v;
     }
-    /* GEIST_SPLIT_PREFILL asked for the twins: unified memory and all. */
-    struct geist_backend_memory mem;
-    if (geist_backend_memory_info(sbe, &mem) != GEIST_OK || (mem.unified_memory && !asked)) {
+    /* GEIST_SPLIT_PREFILL asked for the twins: on unified memory, on a
+     * backend that reports no memory and where the host's is unknown too. */
+    struct geist_backend_memory mem   = {0};
+    const bool                  known = geist_backend_memory_info(sbe, &mem) == GEIST_OK;
+    if (!asked && (!known || mem.unified_memory)) {
         return 0;
     }
-    if (mem.unified_memory) {
+    if (known && mem.unified_memory) {
         return 64; /* no host copy: the twins are the device's, whose budget speaks for itself */
     }
     size_t copy = 0;
@@ -1907,7 +1924,7 @@ offload_m_min(const struct transformer_arch_state *st, struct geist_backend *sbe
                 L->down_proj_w.raw_nbytes;
     }
     const size_t avail = geist_mem_available();
-    if (avail == 0 || copy > avail / 5 * 4) {
+    if (avail == 0 ? !asked : copy > avail / 5 * 4) {
         if (geist_env_flag("GEIST_VERBOSE", false)) {
             fprintf(stderr,
                     "geist: offload off: its copy of %zu MiB needs more host memory than the "
@@ -2034,6 +2051,162 @@ static struct gguf_ctx *gguf_src_open(const struct gguf_src *src) {
                                 : gguf_open_memory(src->data, src->size, &err);
 }
 
+/* ---- Where the prefill twins start to pay (GEIST_SPLIT_PREFILL) ---------
+ *
+ * A chunk costs each backend a fixed part and a part per row; the GPU's
+ * fixed part is the larger (its host stages wait for the card), its part
+ * per row the smaller. Two chunk sizes on each give the two lines, and the
+ * row count where they cross, with a tenth on top so a tie stays on the
+ * CPU, is the threshold (Ternary-Bonsai-3 on an M1 Max: 96 rows are a tie,
+ * 64 are 23 % faster on the CPU, 128 9 % faster on Metal). It is measured
+ * once per model, backend pair and kernel generation and kept in
+ * <cache>/offload/ (not under CI, whose runs must not depend on an earlier
+ * job's); GEIST_OFFLOAD_M_MIN overrides it. */
+constexpr size_t OFFLOAD_CAL_LO = 16, OFFLOAD_CAL_HI = 96;
+
+/* The cache file of `st` and its twins; false: no cache. */
+static bool
+offload_cache_path(const struct transformer_arch_state *st, size_t n, char path[static n]) {
+    const char *ci = getenv("CI");
+    char        dir[900];
+    if ((ci != nullptr && ci[0] != '\0') || !geist_cache_dir(sizeof dir, "offload", dir)) {
+        return false;
+    }
+    const struct geist_backend *tbe = st->offload->twins->backend;
+    const int w = snprintf(path,
+                           n,
+                           "%s/%016llx-%s.%u-%s.%u.txt",
+                           dir,
+                           (unsigned long long) moe_profile_key(st->gguf),
+                           st->backend->desc->name,
+                           (unsigned) st->backend->desc->caps.calibration_generation,
+                           tbe->desc->name,
+                           (unsigned) tbe->desc->caps.calibration_generation);
+    return w > 0 && (size_t) w < n;
+}
+
+/* Milliseconds of the faster of two prefills of m rows from an empty
+ * session, on the twins (m_min 1) or on the load backend (SIZE_MAX);
+ * negative when a prefill fails. */
+static double offload_time(struct transformer_arch_session *sess, size_t m, size_t m_min) {
+    struct transformer_arch_state *st = sess->model;
+    geist_token_t                  ids[OFFLOAD_CAL_HI];
+    for (size_t i = 0; i < m; i++) {
+        ids[i] = (geist_token_t) ((i * 37 + 5) % st->vocab_size);
+    }
+    st->offload->m_min = m_min;
+    double best        = -1.0;
+    for (int r = 0; r < 2; r++) {
+        transformer_session_reset(sess);
+        const uint64_t t0 = geist_now_ns();
+        if (transformer_prefill_text_batch(sess, m, ids) != GEIST_OK) {
+            return -1.0;
+        }
+        const double ms = (double) (geist_now_ns() - t0) * 1e-6;
+        best            = best < 0.0 || ms < best ? ms : best;
+    }
+    return best;
+}
+
+/* The threshold of `st` with twins attached: from the cache, else measured
+ * (and cached). 0: the twins never pay. Leaves the default where a
+ * measurement fails. */
+static void offload_calibrate(struct transformer_arch_state   *st,
+                              const struct geist_session_opts *opts) {
+    struct transformer_offload *o       = st->offload;
+    const bool                  verbose = geist_env_flag("GEIST_VERBOSE", false);
+    char                        path[1024];
+    const bool                  cached = offload_cache_path(st, sizeof path, path);
+    FILE                       *f      = cached ? fopen(path, "r") : nullptr;
+    if (f != nullptr) {
+        static const char head[]   = "geist offload v1 m_min ";
+        char              line[64] = "", *end = line;
+        const bool        read = fgets(line, sizeof line, f) != nullptr;
+        fclose(f);
+        /* A foreign or cut file is measured over. */
+        const bool          ok  = read && strncmp(line, head, sizeof head - 1) == 0;
+        const unsigned long got = ok ? strtoul(line + sizeof head - 1, &end, 10) : 0;
+        if (ok && end != line + sizeof head - 1 && *end == '\n' && got <= 65536) {
+            o->m_min = (size_t) got;
+            if (verbose) {
+                fprintf(stderr, "geist: offload: threshold %lu rows (%s)\n", got, path);
+            }
+            return;
+        }
+    }
+    struct geist_session_opts so = opts != nullptr ? *opts : (struct geist_session_opts) {0};
+    so.max_seq_len = st->max_seq_len < 2 * OFFLOAD_CAL_HI ? st->max_seq_len : 2 * OFFLOAD_CAL_HI;
+    so.m_max       = 0;
+    const size_t fallback = o->m_min;
+    /* Synthetic tokens are not what the router's profile should count. */
+    struct transformer_moe_profile *prof = st->moe_prof;
+    st->moe_prof                         = nullptr;
+    /* A window shorter than the larger chunk: nothing to measure with. */
+    struct transformer_arch_session *sess =
+            st->max_seq_len >= OFFLOAD_CAL_HI ? transformer_session_alloc(st, &so) : nullptr;
+    double t[2][2] = {{-1.0, -1.0}, {-1.0, -1.0}}; /* [gpu][hi] */
+    if (sess != nullptr && sess->twin_sess != nullptr) {
+        /* The first chunk on each side pays for pipelines and page-ins. */
+        const bool warm = offload_time(sess, OFFLOAD_CAL_LO, 1) >= 0.0 &&
+                          offload_time(sess, OFFLOAD_CAL_LO, SIZE_MAX) >= 0.0;
+        for (size_t g = 0; warm && g < 2; g++) {
+            t[g][0] = offload_time(sess, OFFLOAD_CAL_LO, g == 1 ? 1 : SIZE_MAX);
+            t[g][1] = offload_time(sess, OFFLOAD_CAL_HI, g == 1 ? 1 : SIZE_MAX);
+        }
+    }
+    if (sess != nullptr) {
+        transformer_session_free(st, sess);
+    }
+    st->moe_prof = prof;
+    o->m_min     = fallback;
+    if (t[0][0] < 0.0 || t[0][1] < 0.0 || t[1][0] < 0.0 || t[1][1] < 0.0) {
+        if (verbose) {
+            fprintf(stderr,
+                    "geist: offload: threshold not measured, %zu rows stand (%s)\n",
+                    fallback,
+                    geist_backend_errmsg(st->backend));
+        }
+        return;
+    }
+    const double span = (double) (OFFLOAD_CAL_HI - OFFLOAD_CAL_LO);
+    const double bc = (t[0][1] - t[0][0]) / span, bg = (t[1][1] - t[1][0]) / span;
+    const double ac = t[0][0] - bc * (double) OFFLOAD_CAL_LO;
+    const double ag = t[1][0] - bg * (double) OFFLOAD_CAL_LO;
+    /* Never: the GPU's rows cost as much as the CPU's. Else the crossing,
+     * at least 8 rows (below that a chunk is nearly a decode step). */
+    const double cross = bc > bg ? (ag - ac) / (bc - bg) * 1.1 : -1.0;
+    o->m_min = bc <= bg ? 0 : cross < 8.0 ? 8 : cross > 65536.0 ? 0 : (size_t) (cross + 0.999);
+    if (verbose) {
+        fprintf(stderr,
+                "geist: offload: %zu / %zu rows take %.0f / %.0f ms on %s, %.0f / %.0f ms on %s: "
+                "threshold %zu rows%s\n",
+                OFFLOAD_CAL_LO,
+                OFFLOAD_CAL_HI,
+                t[0][0],
+                t[0][1],
+                st->backend->desc->name,
+                t[1][0],
+                t[1][1],
+                o->twins->backend->desc->name,
+                o->m_min,
+                o->m_min == 0 ? " (the twins never pay)" : "");
+    }
+    if (cached) {
+        char dir[1024];
+        snprintf(dir, sizeof dir, "%s", path);
+        char *slash = strrchr(dir, '/');
+        if (slash != nullptr) {
+            *slash = '\0';
+            geist_cache_mkdirs(dir);
+        }
+        f = fopen(path, "w");
+        if (f != nullptr) {
+            fprintf(f, "geist offload v1 m_min %zu\n", o->m_min);
+            fclose(f);
+        }
+    }
+}
+
 /* GEIST_SPLIT_PREFILL: the whole model on `be`, a CPU backend, and twins of
  * every layer on the split backend for the large prefill chunks. `gguf` is
  * consumed; the twins open `src` again. */
@@ -2063,6 +2236,14 @@ static enum geist_status create_prefill_twins(struct geist_backend            *b
         }
         if (s != GEIST_OK) {
             *out = nullptr;
+        }
+        long v;
+        if (s == GEIST_OK && !(geist_parse_long(getenv("GEIST_OFFLOAD_M_MIN"), &v) && v >= 0)) {
+            offload_calibrate(*out, opts);
+            if ((*out)->offload->m_min == 0) { /* never: the model as if not asked */
+                offload_destroy((*out)->offload);
+                (*out)->offload = nullptr;
+            }
         }
     }
     return s;

@@ -556,6 +556,9 @@ load_on(const struct load_args *a, struct geist_backend *be, struct geist_model 
  * load again on the CPU backend, which the model then owns. */
 [[nodiscard]] static enum geist_status
 load_auto(const struct load_args *a, struct geist_backend *be, struct geist_model **out) {
+    if (be != nullptr) {
+        be->auto_twins = false;
+    }
     const enum geist_status s = load_on(a, be, out);
     char                    why[512];
     struct geist_backend   *cpu = nullptr;
@@ -564,8 +567,29 @@ load_auto(const struct load_args *a, struct geist_backend *be, struct geist_mode
         return s;
     }
     geist_model_destroy(*out); /* frees the GPU memory before the CPU load */
-    *out                       = nullptr;
-    const enum geist_status cs = load_on(a, cpu, out);
+    *out = nullptr;
+    /* The refusal asked for the model on the CPU with `be` as its prefill
+     * twins (a family that decodes faster there): that first, unless the
+     * caller has a split of its own; the CPU alone when the twins do not
+     * load either (the GPU's memory budget, a format it has no kernel for). */
+    const bool twins = be->auto_twins && (a->opts == nullptr || a->opts->split_backend == nullptr);
+    enum geist_status cs = GEIST_E_UNSUPPORTED;
+    be->auto_twins       = false;
+    if (twins) {
+        struct geist_session_opts o =
+                a->opts != nullptr ? *a->opts : (struct geist_session_opts) {0};
+        o.split_backend     = be;
+        o.split_layers      = GEIST_SPLIT_PREFILL;
+        struct load_args a2 = *a;
+        a2.opts             = &o;
+        cs                  = load_on(&a2, cpu, out);
+        if (cs == GEIST_OK && *out != nullptr) {
+            (*out)->auto_backend = be;
+            return GEIST_OK;
+        }
+        snprintf(why, sizeof why, "%s", geist_last_create_error());
+    }
+    cs = load_on(a, cpu, out);
     if (cs != GEIST_OK) {
         geist_backend_destroy(cpu);
         return cs;
