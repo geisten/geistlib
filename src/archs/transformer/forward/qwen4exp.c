@@ -18,15 +18,12 @@
 #include "internal.h"
 #include "blocks.h"
 #include "ple_ngram.h"
+#include "sigmoid.h"
 #include "gguf_dequant.h"
 #include "heap.h"
 
 #include <math.h>
 #include <string.h>
-
-static inline float sigmoidf(float x) {
-    return 1.0f / (1.0f + expf(-x));
-}
 
 /* 1 / rms(x[0, n)) for an RMSNorm with eps. */
 static float inv_rms(size_t n, const float x[static n], float eps) {

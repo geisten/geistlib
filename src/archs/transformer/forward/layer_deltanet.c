@@ -41,6 +41,7 @@
 #include "geist_gemm.h"
 #include "heap.h"
 #include "par.h"
+#include "sigmoid.h"
 
 #include <geist.h>
 #include <geist_backend.h>
@@ -62,7 +63,7 @@ static inline float silu_f(float v) {
 
 /* The output gate: silu(z), or sigmoid(z) for qwen4exp. */
 static inline float dn_gate(float z, bool sigmoid) {
-    return sigmoid ? 1.0f / (1.0f + expf(-z)) : silu_f(z);
+    return sigmoid ? sigmoidf(z) : silu_f(z);
 }
 
 /* RMS-normalize `n` values of x in place with weight w (plain 1-centered
@@ -593,7 +594,7 @@ static void dn_prefill_conv_rows(void *ctx, size_t t0, size_t t1) {
                 q[h * d_k + i] *= qscale;
         }
         for (size_t hv = 0; hv < n_vh; hv++) {
-            betas[t * n_vh + hv] = 1.0f / (1.0f + expf(-bb[t * n_vh + hv]));
+            betas[t * n_vh + hv] = sigmoidf(bb[t * n_vh + hv]);
             const float sp       = log1pf(expf(baa[t * n_vh + hv] + dtb[hv]));
             gs[t * n_vh + hv]    = aw[hv] * sp;
         }
@@ -796,7 +797,7 @@ static void dn_step_heads(void *ctx, size_t h0, size_t h1) {
     const size_t              d_v  = j->d_v;
     const float               eps  = j->eps;
     for (size_t hv = h0; hv < h1; hv++) {
-        const float beta = 1.0f / (1.0f + expf(-b_t[hv]));
+        const float beta = sigmoidf(b_t[hv]);
         /* softplus in f32; aw = -exp(A_log) already */
         const float sp    = log1pf(expf(a_t[hv] + dtb[hv]));
         const float g     = aw[hv] * sp;

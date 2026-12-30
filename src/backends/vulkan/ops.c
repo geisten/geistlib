@@ -12,6 +12,7 @@
 #include "hadamard.h" /* host fallback of hadamard_rotate */
 #include "linear_ref.h"
 #include "par.h"
+#include "sigmoid.h"
 #include "tensor_view.h" /* geist_tensor_elems: checked element count */
 
 /* Everything the backend knows per weight dtype, in one place (#465): the
@@ -1240,7 +1241,7 @@ static_assert(sizeof(enum vk_ew3_op) == sizeof(uint32_t));
                 break;
             }
             case EW3_SIGMOID_MUL:
-                yrow[i] = arow[i] * (1.0f / (1.0f + expf(-brow[i])));
+                yrow[i] = arow[i] * sigmoidf(brow[i]);
                 break;
             case EW3_GELU_MUL: /* handled per row above */
                 break;

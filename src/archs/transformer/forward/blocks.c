@@ -10,6 +10,7 @@
 #include <string.h>
 #include "../rotation.h"
 #include "gemma4_kernels.h" /* rope_table_width: shared RoPE geometry, lives here today */
+#include "sigmoid.h"
 
 enum geist_status blk_rmsnorm(struct transformer_layer_forward_ctx *ctx,
                               size_t                                n,
@@ -533,7 +534,7 @@ enum geist_status blk_o_proj(struct transformer_layer_forward_ctx *ctx) {
             }
             const size_t n = ctx->seq * q;
             for (size_t i = 0; i < n; i++)
-                ap[i] *= 1.0f / (1.0f + expf(-gp[i]));
+                ap[i] *= sigmoidf(gp[i]);
             ctx->v->buffer_unmap(attn);
             ctx->v->buffer_unmap(ctx->sess->qgate_gate);
         }
