@@ -483,7 +483,8 @@ offload_takes(const struct transformer_arch_session *sess, size_t q_position, si
 }
 
 /* Offload: the K/V rows [twin_valid, upto) of the load backend's cache into
- * the twins' (twin_lazy), one append a layer. */
+ * the twins' (twin_lazy), one append a layer, in pieces of the twins' chunk
+ * size (a restore leaves the whole cache to bring over). */
 [[nodiscard]] static enum geist_status twin_catch_up(struct transformer_arch_session *sess,
                                                      size_t                           upto) {
     const struct transformer_arch_state *st   = sess->model;
@@ -492,7 +493,8 @@ offload_takes(const struct transformer_arch_session *sess, size_t q_position, si
     if (upto <= from) {
         return GEIST_OK;
     }
-    const size_t      n   = upto - from;
+    const size_t      m   = sess->twin_sess->m_max;
+    const size_t      n   = upto - from < m ? upto - from : m;
     void             *raw = nullptr;
     enum geist_status s   = GEIST_OK;
     for (size_t li = st->layer_lo; s == GEIST_OK && li < st->n_layers; li++) {
@@ -535,10 +537,11 @@ offload_takes(const struct transformer_arch_session *sess, size_t q_position, si
         }
     }
     safe_free(&raw);
-    if (s == GEIST_OK) {
-        sess->twin_valid = upto;
+    if (s != GEIST_OK) {
+        return s;
     }
-    return s;
+    sess->twin_valid = from + n;
+    return twin_catch_up(sess, upto);
 }
 
 size_t transformer_prefill_chunk(const struct transformer_arch_session *sess,

@@ -85,8 +85,10 @@ static bool script(const struct tf_buf  *g,
                    struct geist_backend *be,
                    struct geist_backend *twin,
                    enum geist_kv_mode    kv,
+                   size_t                m_max,
                    struct out           *o) {
     const struct geist_session_opts opts = {.kv_mode       = kv,
+                                            .m_max         = m_max,
                                             .top_p         = 1.0f,
                                             .max_seq_len   = 128,
                                             .split_backend = twin,
@@ -206,10 +208,15 @@ int main(void) {
             {"qwen35moe folded", mf_qwen35_gguf(&moe), v.n_tok},
             {"qwen4exp", mf_qwen35_gguf(&q4x), v.n_tok},
     };
+    /* F16 by name, not the default: that is a quantized cache on some
+     * hosts. Chunks of 8: the restore's catch-up is longer than a chunk. */
     static const struct {
         enum geist_kv_mode kv;
+        size_t             m_max;
         const char        *name;
-    } kvs[]                     = {{GEIST_KV_FP32, "FP32"}, {GEIST_KV_AUTO, "default"}};
+    } kvs[]                     = {{GEIST_KV_FP32, 0, "FP32"},
+                                   {GEIST_KV_F16, 0, "F16"},
+                                   {GEIST_KV_FP32, 8, "FP32, chunks of 8"}};
     int                   fails = 0;
     static struct out     alone, twins;
     struct geist_backend *be = nullptr, *be2 = nullptr, *gpu = nullptr;
@@ -229,21 +236,35 @@ int main(void) {
                      "%s, KV %s: both runs complete",
                      models[i].name,
                      kvs[k].name);
-            const bool ok = script(&models[i].g, vocab, be, nullptr, kvs[k].kv, &alone) &&
-                            script(&models[i].g, vocab, be, be2, kvs[k].kv, &twins);
+            const size_t mm = kvs[k].m_max;
+            const bool   ok = script(&models[i].g, vocab, be, nullptr, kvs[k].kv, mm, &alone) &&
+                              script(&models[i].g, vocab, be, be2, kvs[k].kv, mm, &twins);
             fails += geist_expect(ok, what);
             if (!ok)
                 continue;
-            bool same = memcmp(alone.tok, twins.tok, sizeof alone.tok) == 0;
-            for (size_t j = 0; j < N_MARKS; j++)
-                same = same && memcmp(alone.logits[j], twins.logits[j], vocab * sizeof(float)) == 0;
+            bool   same = memcmp(alone.tok, twins.tok, sizeof alone.tok) == 0;
+            size_t at   = N_MARKS;
+            for (size_t j = N_MARKS; j-- > 0;)
+                if (memcmp(alone.logits[j], twins.logits[j], vocab * sizeof(float)) != 0)
+                    at = j;
+            /* Chunks of 8: the prompt of 9 is 5 + 4 rows alone and 8 + 1
+             * with twins (a chunk does not shrink below their threshold),
+             * so the last bits differ from there on. */
+            const double d = at < N_MARKS ? rel_l2(vocab, twins.logits[at], alone.logits[at]) : 0.0;
+            same           = same && (mm == 0 ? at == N_MARKS : at >= 5 && d <= 1e-5);
             snprintf(what,
                      sizeof what,
-                     "%s, KV %s: byte-identical with twins",
+                     "%s, KV %s: %s with twins (first other mark %zu of %zu, rel L2 %.2e)",
                      models[i].name,
-                     kvs[k].name);
+                     kvs[k].name,
+                     mm == 0 ? "byte-identical"
+                             : "byte-identical up to the prompt of 9, 1e-5 after",
+                     at,
+                     N_MARKS,
+                     d);
             fails += geist_expect(same, what);
-            /* Every prompt of eight tokens or more. */
+            /* Every prompt of eight tokens or more; with chunks of 8, every
+             * chunk of 8 of the five prompts. */
             snprintf(what,
                      sizeof what,
                      "%s, KV %s: 5 chunks ran on the twins (%lu), none without them (%lu)",
@@ -251,30 +272,47 @@ int main(void) {
                      kvs[k].name,
                      twins.chunks,
                      alone.chunks);
-            fails += geist_expect(twins.chunks == 5 && alone.chunks == 0, what);
+            fails += geist_expect(
+                    (mm == 0 ? twins.chunks == 5 : twins.chunks >= 5) && alone.chunks == 0, what);
         }
         {
             char       what[128];
-            const bool ok    = script(&models[i].g, vocab, be, nullptr, GEIST_KV_INT8, &alone) &&
-                               script(&models[i].g, vocab, be, be2, GEIST_KV_INT8, &twins);
+            const bool ok = script(&models[i].g, vocab, be, nullptr, GEIST_KV_INT8, 0, &alone) &&
+                            script(&models[i].g, vocab, be, be2, GEIST_KV_INT8, 0, &twins);
+            /* The twins attend over the rows as computed, the load backend
+             * over its quantized ones: the logits differ by that, and where
+             * two candidates are that close a decode step may pick the other
+             * one. A mark is compared while the tokens decoded before it
+             * are the same: 0 and 6 always (no decode before the first, a
+             * reset before the last), 1 to 3 and 5 after the first five, 4
+             * after all ten. */
+            const bool t1    = memcmp(alone.tok, twins.tok, N_DECODE * sizeof alone.tok[0]) == 0;
+            const bool t2    = memcmp(alone.tok, twins.tok, sizeof alone.tok) == 0;
             double     worst = 0.0;
+            size_t     n_cmp = 0;
             for (size_t j = 0; ok && j < N_MARKS; j++) {
-                const double d = rel_l2(vocab, twins.logits[j], alone.logits[j]);
-                worst          = d > worst ? d : worst;
+                if (j == 0 || j == 6 || (j == 4 ? t2 : t1)) {
+                    const double d = rel_l2(vocab, twins.logits[j], alone.logits[j]);
+                    worst          = d > worst ? d : worst;
+                    n_cmp++;
+                }
             }
             snprintf(what,
                      sizeof what,
-                     "%s, KV INT8: rel L2 %.2e <= 0.05, 4 chunks on the twins (%lu)",
+                     "%s, KV INT8: rel L2 %.2e <= 0.05 over %zu marks of %zu, 4 chunks on the "
+                     "twins (%lu)",
                      models[i].name,
                      worst,
+                     n_cmp,
+                     N_MARKS,
                      twins.chunks);
             fails += geist_expect(ok && worst <= 0.05 && twins.chunks == 4, what);
         }
         if (gpu == nullptr)
             continue;
         char       what[128];
-        const bool ok    = script(&models[i].g, vocab, be, nullptr, GEIST_KV_FP32, &alone) &&
-                           script(&models[i].g, vocab, be, gpu, GEIST_KV_FP32, &twins);
+        const bool ok    = script(&models[i].g, vocab, be, nullptr, GEIST_KV_FP32, 0, &alone) &&
+                           script(&models[i].g, vocab, be, gpu, GEIST_KV_FP32, 0, &twins);
         double     worst = 0.0;
         bool       top   = ok;
         for (size_t j = 0; ok && j < N_MARKS; j++) {
@@ -303,10 +341,11 @@ int main(void) {
         setenv("GEIST_MOE_PROFILE_CACHE", "0", 1); /* nothing else into tmp */
         setenv("XDG_CACHE_HOME", tmp, 1);
         const size_t q = sizeof models / sizeof models[0] - 1; /* qwen4exp */
-        const bool ok = have &&
-                        script(&models[q].g, models[q].vocab, be, nullptr, GEIST_KV_FP32, &alone) &&
-                        script(&models[q].g, models[q].vocab, be, be2, GEIST_KV_FP32, &twins);
-        bool       same = ok && memcmp(alone.tok, twins.tok, sizeof alone.tok) == 0;
+        const bool   ok =
+                have &&
+                script(&models[q].g, models[q].vocab, be, nullptr, GEIST_KV_FP32, 0, &alone) &&
+                script(&models[q].g, models[q].vocab, be, be2, GEIST_KV_FP32, 0, &twins);
+        bool same = ok && memcmp(alone.tok, twins.tok, sizeof alone.tok) == 0;
         for (size_t j = 0; j < N_MARKS; j++)
             same = same &&
                    memcmp(alone.logits[j], twins.logits[j], models[q].vocab * sizeof(float)) == 0;
@@ -340,9 +379,10 @@ int main(void) {
         geist_backend_create("auto", nullptr, nullptr, &aut) == GEIST_OK &&
         strcmp(geist_backend_name(aut), "metal") == 0) {
         const size_t q = sizeof models / sizeof models[0] - 1;
-        const bool ok = script(&models[q].g, models[q].vocab, be, nullptr, GEIST_KV_FP32, &alone) &&
-                        script(&models[q].g, models[q].vocab, aut, nullptr, GEIST_KV_FP32, &twins);
-        double     worst = 0.0;
+        const bool   ok =
+                script(&models[q].g, models[q].vocab, be, nullptr, GEIST_KV_FP32, 0, &alone) &&
+                script(&models[q].g, models[q].vocab, aut, nullptr, GEIST_KV_FP32, 0, &twins);
+        double worst = 0.0;
         for (size_t j = 0; ok && j < N_MARKS; j++) {
             const double d = rel_l2(models[q].vocab, twins.logits[j], alone.logits[j]);
             worst          = d > worst ? d : worst;
