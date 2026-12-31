@@ -96,7 +96,21 @@ struct mf_qwen35 {
      * keys out: folded weights nothing rotates for. */
     uint32_t fold_experts;
     bool     fold_no_keys;
+    /* qwen4exp when hc > 0 (experts > 0 too): hc residual streams with
+     * mixers of rank hc_rank around every block and before the head, the
+     * separate DeltaNet tensors (as Ternary-Bonsai-3 has them), and the
+     * n-gram stage at layer 0, which must be a DeltaNet layer: trigrams,
+     * two heads each over MF_NGRAM_VOCAB rows of MF_NGRAM_DIM, a conv of
+     * three taps (so a position reads the rows 3 and 6 back). */
+    uint32_t hc, hc_rank;
 };
+
+constexpr uint32_t MF_NGRAM       = 3;
+constexpr uint32_t MF_NGRAM_PER   = 2;
+constexpr uint32_t MF_NGRAM_VOCAB = 7;
+constexpr uint32_t MF_NGRAM_DIM   = 4;
+constexpr uint32_t MF_NGRAM_CONV  = 3;
+constexpr uint32_t MF_NGRAM_HEADS = (MF_NGRAM - 1) * MF_NGRAM_PER;
 
 static inline void mf_key(struct tf_buf *o, const char *key, uint32_t type) {
     tf_gstr(o, key, strlen(key));
@@ -525,12 +539,40 @@ static inline struct tf_buf mf_qwen35_gguf(const struct mf_qwen35 *c) {
     const uint64_t    value_dim = (uint64_t) c->dn_v_heads * c->dn_head_v;
     const uint64_t    conv_dim  = 2 * key_dim + value_dim;
     struct mf_tensors ts        = {0};
+    const uint64_t    wide      = (uint64_t) c->hc * c->d_model;
     mf_add(&ts, c->d_model, vocab, MF_RAND, "token_embd.weight"); /* tied lm_head */
-    mf_add(&ts, c->d_model, 0, MF_ONE, "output_norm.weight");
+    if (c->hc == 0) {
+        mf_add(&ts, c->d_model, 0, MF_ONE, "output_norm.weight");
+    } else {
+        mf_add(&ts, wide, 0, MF_ONE, "output_hc_norm.weight");
+        mf_add(&ts, wide, c->hc_rank, MF_RAND, "output_hc_down.weight");
+        mf_add(&ts, c->hc_rank, wide, MF_RAND, "output_hc_up.weight");
+        mf_add(&ts,
+               MF_NGRAM_DIM,
+               (uint64_t) MF_NGRAM_HEADS * MF_NGRAM_VOCAB,
+               MF_RAND,
+               "per_layer_token_embd.weight");
+        const uint64_t in = (uint64_t) MF_NGRAM_HEADS * MF_NGRAM_DIM;
+        mf_add(&ts, in, wide, MF_RAND, "blk.0.ple_key.weight");
+        mf_add(&ts, in, c->d_model, MF_RAND, "blk.0.ple_value.weight");
+        mf_add(&ts, wide, 0, MF_ONE, "blk.0.ple_norm_key.weight");
+        mf_add(&ts, wide, 0, MF_ONE, "blk.0.ple_norm_query.weight");
+        mf_add(&ts, wide, 0, MF_ONE, "blk.0.ple_norm_conv.weight");
+        mf_add(&ts, MF_NGRAM_CONV, wide, MF_RAND, "blk.0.ple_conv1d.weight");
+    }
     for (uint32_t l = 0; l < c->layers; l++) {
-        mf_add(&ts, c->d_model, 0, MF_ONE, "blk.%u.attn_norm.weight", l);
-        /* The pre-FFN norm, under its HF name in this family. */
-        mf_add(&ts, c->d_model, 0, MF_ONE, "blk.%u.post_attention_norm.weight", l);
+        static const char *const mixer[] = {"attn", "ffn"};
+        for (size_t m = 0; m < 2 && c->hc > 0; m++) {
+            mf_add(&ts, wide, 0, MF_ONE, "blk.%u.hc_%s_norm.weight", l, mixer[m]);
+            mf_add(&ts, wide, c->hc_rank, MF_RAND, "blk.%u.hc_%s_down.weight", l, mixer[m]);
+            mf_add(&ts, wide, c->hc, MF_RAND, "blk.%u.hc_%s_inject.weight", l, mixer[m]);
+            mf_add(&ts, c->hc_rank, wide, MF_RAND, "blk.%u.hc_%s_up.weight", l, mixer[m]);
+        }
+        if (c->hc == 0) {
+            mf_add(&ts, c->d_model, 0, MF_ONE, "blk.%u.attn_norm.weight", l);
+            /* The pre-FFN norm, under its HF name in this family. */
+            mf_add(&ts, c->d_model, 0, MF_ONE, "blk.%u.post_attention_norm.weight", l);
+        }
         if ((l + 1) % c->interval == 0) {
             mf_add(&ts, c->head_dim, 0, MF_ONE, "blk.%u.attn_q_norm.weight", l);
             mf_add(&ts, c->head_dim, 0, MF_ONE, "blk.%u.attn_k_norm.weight", l);
@@ -576,7 +618,7 @@ static inline struct tf_buf mf_qwen35_gguf(const struct mf_qwen35 *c) {
         mf_add(&ts, c->ffn, c->d_model, MF_RAND, "blk.%u.ffn_down_shexp.weight", l);
         ts.t[ts.n - 1].scale = c->dense_twin ? 2.0f : 1.0f;
     }
-    const char *const arch = c->experts > 0 ? "qwen35moe" : "qwen35";
+    const char *const arch = c->hc > 0 ? "qwen4exp" : c->experts > 0 ? "qwen35moe" : "qwen35";
     const struct {
         const char *key;
         uint32_t    v;
@@ -607,9 +649,40 @@ static inline struct tf_buf mf_qwen35_gguf(const struct mf_qwen35 *c) {
     tf_u32(&o, 3);
     tf_u64(&o, ts.n);
     const bool fold_keys = c->fold_experts != 0 && !c->fold_no_keys;
-    tf_u64(&o, 1 + n_u32 + 2 + TF_TOKENIZER_KEYS + (fold_keys ? 8 : 0));
+    tf_u64(&o, 1 + n_u32 + 2 + TF_TOKENIZER_KEYS + (fold_keys ? 8 : 0) + (c->hc > 0 ? 11 : 0));
     mf_key(&o, "general.architecture", TF_GGUF_STRING);
     tf_gstr(&o, arch, strlen(arch));
+    if (c->hc > 0) {
+        const struct {
+            const char *key;
+            uint32_t    v;
+        } hk[] = {{"qwen4exp.hyper_connection.count", c->hc},
+                  {"qwen4exp.hyper_connection.low_rank", c->hc_rank},
+                  {"qwen4exp.ple.ngram_size", MF_NGRAM},
+                  {"qwen4exp.ple.heads_per_ngram", MF_NGRAM_PER},
+                  {"qwen4exp.ple.eos_token_id", 0},
+                  {"qwen4exp.ple.conv_kernel", MF_NGRAM_CONV},
+                  {"qwen4exp.embedding_length_per_layer_input", MF_NGRAM_DIM}};
+        for (size_t i = 0; i < sizeof hk / sizeof hk[0]; i++) {
+            mf_key(&o, hk[i].key, TF_GGUF_UINT32);
+            tf_u32(&o, hk[i].v);
+        }
+        const struct {
+            const char *key;
+            uint64_t    n;
+            uint32_t    v[4]; /* v[0] + i * v[1] */
+        } ha[] = {{"qwen4exp.ple.layers", 1, {0, 0}},
+                  {"qwen4exp.ple.layer_multipliers", MF_NGRAM, {7919, 104729}},
+                  {"qwen4exp.ple.head_offsets", MF_NGRAM_HEADS, {0, MF_NGRAM_VOCAB}},
+                  {"qwen4exp.ple.head_vocab_sizes", MF_NGRAM_HEADS, {MF_NGRAM_VOCAB, 0}}};
+        for (size_t i = 0; i < sizeof ha / sizeof ha[0]; i++) {
+            mf_key(&o, ha[i].key, TF_GGUF_ARRAY);
+            tf_u32(&o, TF_GGUF_UINT32);
+            tf_u64(&o, ha[i].n);
+            for (uint64_t j = 0; j < ha[i].n; j++)
+                tf_u32(&o, ha[i].v[0] + (uint32_t) j * ha[i].v[1]);
+        }
+    }
     if (fold_keys) {
         static const char *const str[][2] = {
                 {"prism.hadamard.transform", "normalized-sylvester-walsh-hadamard"},

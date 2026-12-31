@@ -601,7 +601,9 @@ TRANSFORMER_FAMILY(qwen35moe,
  * (moe_gpu.c); elsewhere the residual, and everywhere the n-gram stage, run
  * on the host. Metal has no sigmoid DeltaNet gate (its mix is the host's)
  * and no kernels for the residual yet: its prefill is ahead of the CPU's,
- * its decode step, a wait for the card at every host stage, behind it.
+ * its decode step, a wait for the card at every host stage, behind it, so
+ * "auto" loads the model on the CPU with the card as its prefill twins
+ * (decode_on_cpu).
  */
 
 constexpr size_t QWEN4EXP_DENSE_MAX = 2048; /* indexer.top_k: QSA == dense up to here */
@@ -878,19 +880,6 @@ static bool populate_layers_qwen4exp(struct transformer_arch_state *st) {
 [[nodiscard]] static enum geist_status qwen4exp_wire_layer(struct transformer_arch_state    *st,
                                                            struct gguf_ctx                  *gguf,
                                                            struct transformer_layer_weights *L) {
-    /* ponytail: "auto" keeps this family on the CPU. A session cannot
-     * prefill on the card and decode on the CPU yet, and Metal's decode
-     * step is under half the CPU's (12 against 27 tok/s, Bonsai-3 on an M1
-     * Max). Naming the backend runs it there. Goes once a session can
-     * change backend between the two. */
-    if (st->backend->auto_cpu) {
-        geist_backend_set_error(st->backend,
-                                GEIST_E_UNSUPPORTED,
-                                "qwen4exp: decode is faster on the CPU; name the backend to "
-                                "run it on %s",
-                                st->backend->desc->name);
-        return GEIST_E_UNSUPPORTED;
-    }
     enum geist_status s = q4x_wire_mixer(st, gguf, L, "attn", 0);
     if (s == GEIST_OK)
         s = q4x_wire_mixer(st, gguf, L, "ffn", 1);
@@ -979,9 +968,14 @@ TRANSFORMER_FAMILY(qwen4exp,
                    populate_layers_qwen4exp,
                    q4x_attention_block,
                    q4x_ffn_block,
-                   .deltanet_block  = q4x_deltanet_block,
-                   .wire_layer      = qwen4exp_wire_layer,
-                   .session_alloc   = qwen4exp_session_alloc,
-                   .session_free    = qwen4exp_session_free,
+                   .deltanet_block = q4x_deltanet_block,
+                   .wire_layer     = qwen4exp_wire_layer,
+                   .session_alloc  = qwen4exp_session_alloc,
+                   .session_free   = qwen4exp_session_free,
+                   /* Metal decodes it at under half the CPU's speed (12
+                    * against 27 tok/s, Bonsai-3, M1 Max): the residual, the
+                    * n-gram stage, the DeltaNet mix and the experts run on
+                    * the host, each after a wait for the card. */
+                   .decode_on_cpu   = true,
                    .kv_auto         = GEIST_KV_F16,
                    .kv_int4_instead = GEIST_KV_F16);

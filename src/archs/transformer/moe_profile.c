@@ -69,22 +69,6 @@ bool moe_profile_dir(size_t n, char dir[static n]) {
     return w > 0 && (size_t) w < n;
 }
 
-/* mkdir -p for the cache directory; a failure shows up when the file is
- * written. */
-static void make_dirs(const char *dir) {
-    char p[1024];
-    if ((size_t) snprintf(p, sizeof p, "%s", dir) >= sizeof p)
-        return;
-    for (char *c = p + 1; *c != '\0'; c++) {
-        if (*c == '/') {
-            *c = '\0';
-            (void) mkdir(p, 0755);
-            *c = '/';
-        }
-    }
-    (void) mkdir(p, 0755);
-}
-
 /* Parses the cache file into p->base; false (and base zeroed) when it is
  * foreign or malformed, with `why` set. */
 static bool read_file(struct transformer_moe_profile *p, FILE *f, const char **why) {
@@ -302,7 +286,7 @@ static void write_file(const struct transformer_moe_profile *p) {
     char *slash = strrchr(dir, '/');
     if (slash != nullptr) {
         *slash = '\0';
-        make_dirs(dir);
+        geist_cache_mkdirs(dir);
     }
     if ((size_t) snprintf(tmp, sizeof tmp, "%s.tmp.%ld", p->path, (long) getpid()) >= sizeof tmp)
         return;

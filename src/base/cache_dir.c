@@ -7,6 +7,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/stat.h>
 
 bool geist_cache_dir(size_t n, const char *sub, char dir[static n]) {
     const char *xdg  = getenv("XDG_CACHE_HOME");
@@ -18,4 +19,18 @@ bool geist_cache_dir(size_t n, const char *sub, char dir[static n]) {
                           ? snprintf(dir, n, "%s/.cache/geist%s%s", home, sep, sub)
                           : -1;
     return w > 0 && (size_t) w < n;
+}
+
+void geist_cache_mkdirs(const char *dir) {
+    char p[1024];
+    if ((size_t) snprintf(p, sizeof p, "%s", dir) >= sizeof p)
+        return;
+    for (char *c = p + 1; *c != '\0'; c++) {
+        if (*c == '/') {
+            *c = '\0';
+            (void) mkdir(p, 0755);
+            *c = '/';
+        }
+    }
+    (void) mkdir(p, 0755);
 }

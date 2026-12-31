@@ -381,8 +381,15 @@ int main(int argc, char **argv) {
         /* "auto": the loader's planner picks (GEIST_SPLIT_AUTO, #78) for the
          * positions this run's session holds (load_opts.max_seq_len below). */
         const bool plan        = strcmp(split_n, "auto") == 0;
-        load_opts.split_layers = plan ? GEIST_SPLIT_AUTO : (size_t) strtoull(split_n, nullptr, 10);
-        if (plan) {
+        const bool prefill     = strcmp(split_n, "prefill") == 0; /* GEIST_SPLIT_PREFILL */
+        load_opts.split_layers = plan      ? GEIST_SPLIT_AUTO
+                                 : prefill ? GEIST_SPLIT_PREFILL
+                                           : (size_t) strtoull(split_n, nullptr, 10);
+        if (prefill) {
+            fprintf(stderr,
+                    "[bench] split: prefill chunks on %s\n",
+                    geist_backend_name(load_opts.split_backend));
+        } else if (plan) {
             fprintf(stderr,
                     "[bench] split: planned on %s\n",
                     geist_backend_name(load_opts.split_backend));

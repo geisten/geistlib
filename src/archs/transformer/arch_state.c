@@ -35,6 +35,8 @@
 #include "ptqtp_awq.h"
 #include "env.h"
 #include "hw_probe.h"
+#include "cache_dir.h"
+#include "clock.h"
 
 #include <geist.h>
 #include <geist_backend.h>
@@ -1289,22 +1291,25 @@ size_t transformer_head_dim_max(const struct transformer_arch_state *st) {
 [[nodiscard]] static enum geist_status split_supported(struct geist_backend                *be,
                                                        struct gguf_ctx                     *gguf,
                                                        const struct transformer_arch_state *st,
-                                                       const struct geist_session_opts     *opts) {
+                                                       const struct geist_session_opts     *opts,
+                                                       bool                                 whole) {
     const char *why = nullptr;
     uint32_t    u   = 0;
     if (st->config.has_ple) {
         why = "per-layer embeddings";
     } else if (st->n_mtp_layers > 0) {
         why = "MTP blocks";
-    } else if (gguf_get_meta_u32(gguf, "prism.hadamard.version", &u)) {
+    } else if (!whole && gguf_get_meta_u32(gguf, "prism.hadamard.version", &u)) {
         why = "a rotated (prism.hadamard) basis";
     } else if (opts != nullptr && opts->awq_scales_path != nullptr) {
         why = "AWQ scales";
     }
+    /* Twins of the whole stack (GEIST_SPLIT_PREFILL) keep the recurrence in
+     * one place per chunk: its state is handed over (forward/step.c). */
     for (size_t li = 0; why == nullptr && li < st->n_layers; li++) {
         if (st->layers[li].is_kv_shared) {
             why = "shared KV caches";
-        } else if (st->layers[li].mixer == GEIST_MIXER_DELTANET) {
+        } else if (!whole && st->layers[li].mixer == GEIST_MIXER_DELTANET) {
             why = "DeltaNet layers";
         }
     }
@@ -1323,7 +1328,28 @@ size_t transformer_head_dim_max(const struct transformer_arch_state *st) {
  * error; on success keeps it open for zero-copy weight aliasing or closes
  * it after copying, by mmap_alias_mode). The state holds and runs layers
  * [lo, min(hi, n_layers)); split_stage: only those, no embedding or head
- * (#49). The full model is lo = 0, hi = SIZE_MAX, !split_stage. */
+ * (#49). The full model is lo = 0, hi = SIZE_MAX, !split_stage. `home`:
+ * the state is the offload twins of that one (nullptr: not twins). */
+/* The twins' experts: each layer's resolved gate, up and down of `home`,
+ * whose CPU backend runs them for both (moe_borrowed). The copies own
+ * nothing: the repacks stay `home`'s to free. */
+static void moe_borrow(struct transformer_arch_state       *st,
+                       const struct transformer_arch_state *home) {
+    for (size_t i = 0; i < st->n_layers; i++) {
+        struct transformer_layer_weights       *L     = &st->layers[i];
+        const struct transformer_layer_weights *H     = &home->layers[i];
+        struct geist_weight                    *dst[] = {L->moe_gate_w, L->moe_up_w, L->moe_down_w};
+        const struct geist_weight              *src[] = {H->moe_gate_w, H->moe_up_w, H->moe_down_w};
+        for (size_t p = 0; p < 3; p++) {
+            for (size_t e = 0; dst[p] != nullptr && src[p] != nullptr && e < L->moe_n_experts;
+                 e++) {
+                dst[p][e] = src[p][e];
+                dst[p][e].flags &= (uint16_t) ~GEIST_W_AUX_HEAP_OWNED;
+            }
+        }
+    }
+}
+
 [[nodiscard]] static enum geist_status state_create_range(struct geist_backend            *be,
                                                           struct gguf_ctx                 *gguf,
                                                           const struct geist_session_opts *opts,
@@ -1331,6 +1357,7 @@ size_t transformer_head_dim_max(const struct transformer_arch_state *st) {
                                                           size_t                           hi,
                                                           bool split_stage,
                                                           bool host_weights,
+                                                          const struct transformer_arch_state *home,
                                                           struct transformer_arch_state **out) {
     if (be == nullptr || gguf == nullptr || out == nullptr) {
         if (gguf != nullptr) {
@@ -1465,8 +1492,21 @@ size_t transformer_head_dim_max(const struct transformer_arch_state *st) {
     }
     st->layer_lo = lo;
     st->layer_hi = hi < st->n_layers ? hi : st->n_layers;
+    /* Before any weight is read: the GPU "auto" picked hands a family that
+     * decodes faster on the CPU back, to become its prefill twins there
+     * (the engine's retry, model.c). */
+    if (be->auto_cpu && home == nullptr && !split_stage && lo == 0 && st->family->decode_on_cpu) {
+        be->auto_twins = true;
+        geist_backend_set_error(be,
+                                GEIST_E_UNSUPPORTED,
+                                "%s decodes on the CPU; %s takes its large prefill chunks",
+                                st->family->name,
+                                be->desc->name);
+        transformer_state_destroy(st);
+        return GEIST_E_UNSUPPORTED;
+    }
     if (split_stage || lo > 0) {
-        gs = split_supported(be, gguf, st, opts);
+        gs = split_supported(be, gguf, st, opts, home != nullptr && lo == 0);
         if (gs != GEIST_OK) {
             transformer_state_destroy(st);
             return gs;
@@ -1520,6 +1560,13 @@ size_t transformer_head_dim_max(const struct transformer_arch_state *st) {
         return s;
     }
 
+    /* Twins on a GPU of a mixture of experts on a CPU backend: the experts
+     * stay where they are, resolved once (moe_borrow below). */
+    if (home != nullptr && home->config.moe_n_experts > 0 &&
+        strncmp(be->desc->name, "cpu_", 4) != 0) {
+        st->moe_cpu      = home->backend;
+        st->moe_borrowed = true;
+    }
     for (size_t i = 0; i < (size_t) st->n_layers; i++) {
         st->layers[i].layer_idx = (int) i;
         if (!transformer_layer_owned(st, i)) {
@@ -1530,6 +1577,9 @@ size_t transformer_head_dim_max(const struct transformer_arch_state *st) {
             transformer_state_destroy(st);
             return s;
         }
+    }
+    if (home != nullptr && st->moe_borrowed) {
+        moe_borrow(st, home);
     }
     for (size_t i = 0; i < st->n_mtp_layers; i++) {
         s = load_mtp_layer(st, gguf, &st->mtp_layers[i]);
@@ -1542,6 +1592,15 @@ size_t transformer_head_dim_max(const struct transformer_arch_state *st) {
     /* prism.hadamard: validate the folded-weight set against the rotated
      * call sites before any session or plan exists. */
     s = transformer_rotation_load(st);
+    if (s == GEIST_OK && home != nullptr && st->rotation.active) {
+        /* ponytail: experts-only folding is checked on twins; a residual
+         * rotated end to end is not, so it is refused until it is. */
+        geist_backend_set_error(be,
+                                GEIST_E_UNSUPPORTED,
+                                "transformer: prefill offload does not support a rotated "
+                                "(prism.hadamard) residual");
+        s = GEIST_E_UNSUPPORTED;
+    }
     if (s != GEIST_OK) {
         transformer_state_destroy(st);
         return s;
@@ -1667,7 +1726,8 @@ enum geist_status transformer_state_create_from_gguf(struct geist_backend       
                                                      struct gguf_ctx                 *gguf,
                                                      const struct geist_session_opts *opts,
                                                      struct transformer_arch_state  **out) {
-    enum geist_status s = state_create_range(be, gguf, opts, 0, SIZE_MAX, false, false, out);
+    enum geist_status s =
+            state_create_range(be, gguf, opts, 0, SIZE_MAX, false, false, nullptr, out);
     /* A mixture of experts counts its router's selections (#165); the
      * counts of earlier runs place its experts below. */
     if (s == GEIST_OK && (*out)->config.moe_n_experts > 0) {
@@ -1800,7 +1860,7 @@ plan_split_layers(struct gguf_ctx *gguf, const struct geist_session_opts *opts, 
                                                     const struct geist_session_opts *opts) {
     struct transformer_arch_state *sub = nullptr;
     enum geist_status              s   = state_create_range(
-            opts->split_backend, gguf2, opts, 0, opts->split_layers, true, false, &sub);
+            opts->split_backend, gguf2, opts, 0, opts->split_layers, true, false, nullptr, &sub);
     if (s != GEIST_OK) {
         geist_backend_set_error(st->backend,
                                 s,
@@ -1837,7 +1897,8 @@ plan_split_layers(struct gguf_ctx *gguf, const struct geist_session_opts *opts, 
  * memory for the twins' copy of the load-backend layers' matrices with a
  * fifth to spare. Off when the split stage holds every layer: the twins
  * would have none, and each session's twin IO buffer would be refused. */
-static size_t offload_m_min(const struct transformer_arch_state *st, struct geist_backend *sbe) {
+static size_t
+offload_m_min(const struct transformer_arch_state *st, struct geist_backend *sbe, bool asked) {
     if (st->layer_lo >= st->n_layers) {
         return 0;
     }
@@ -1845,9 +1906,15 @@ static size_t offload_m_min(const struct transformer_arch_state *st, struct geis
     if (geist_parse_long(getenv("GEIST_OFFLOAD_M_MIN"), &v) && v >= 0) {
         return (size_t) v;
     }
-    struct geist_backend_memory mem;
-    if (geist_backend_memory_info(sbe, &mem) != GEIST_OK || mem.unified_memory) {
+    /* GEIST_SPLIT_PREFILL asked for the twins: on unified memory, on a
+     * backend that reports no memory and where the host's is unknown too. */
+    struct geist_backend_memory mem   = {0};
+    const bool                  known = geist_backend_memory_info(sbe, &mem) == GEIST_OK;
+    if (!asked && (!known || mem.unified_memory)) {
         return 0;
+    }
+    if (known && mem.unified_memory) {
+        return 64; /* no host copy: the twins are the device's, whose budget speaks for itself */
     }
     size_t copy = 0;
     for (size_t li = st->layer_lo; li < st->n_layers; li++) {
@@ -1857,7 +1924,7 @@ static size_t offload_m_min(const struct transformer_arch_state *st, struct geis
                 L->down_proj_w.raw_nbytes;
     }
     const size_t avail = geist_mem_available();
-    if (avail == 0 || copy > avail / 5 * 4) {
+    if (avail == 0 ? !asked : copy > avail / 5 * 4) {
         if (geist_env_flag("GEIST_VERBOSE", false)) {
             fprintf(stderr,
                     "geist: offload off: its copy of %zu MiB needs more host memory than the "
@@ -1903,8 +1970,19 @@ static void offload_destroy(struct transformer_offload *o) {
         gguf_close(gguf3);
     } else {
         o->m_min = m_min;
-        s        = state_create_range(
-                opts->split_backend, gguf3, opts, st->layer_lo, SIZE_MAX, true, true, &o->twins);
+        /* On unified memory there is no bus to stream host matrices over. */
+        struct geist_backend_memory mem;
+        const bool host = geist_backend_memory_info(opts->split_backend, &mem) != GEIST_OK ||
+                          !mem.unified_memory;
+        s               = state_create_range(opts->split_backend,
+                                             gguf3,
+                                             opts,
+                                             st->layer_lo,
+                                             SIZE_MAX,
+                                             true,
+                                             host,
+                                             st,
+                                             &o->twins);
     }
     if (s != GEIST_OK) {
         geist_backend_set_error(st->backend,
@@ -1973,6 +2051,205 @@ static struct gguf_ctx *gguf_src_open(const struct gguf_src *src) {
                                 : gguf_open_memory(src->data, src->size, &err);
 }
 
+/* ---- Where the prefill twins start to pay (GEIST_SPLIT_PREFILL) ---------
+ *
+ * A chunk costs each backend a fixed part and a part per row; the GPU's
+ * fixed part is the larger (its host stages wait for the card), its part
+ * per row the smaller. Two chunk sizes on each give the two lines, and the
+ * row count where they cross, with a tenth on top so a tie stays on the
+ * CPU, is the threshold (Ternary-Bonsai-3 on an M1 Max: 96 rows are a tie,
+ * 64 are 23 % faster on the CPU, 128 9 % faster on Metal). It is measured
+ * once per model, backend pair and kernel generation and kept in
+ * <cache>/offload/ (not under CI, whose runs must not depend on an earlier
+ * job's); GEIST_OFFLOAD_M_MIN overrides it. */
+constexpr size_t OFFLOAD_CAL_LO = 16;
+constexpr size_t OFFLOAD_CAL_HI = 96;
+
+/* The cache file of `st` and its twins; false: no cache. */
+static bool
+offload_cache_path(const struct transformer_arch_state *st, size_t n, char path[static n]) {
+    const char *ci = getenv("CI");
+    char        dir[900];
+    if ((ci != nullptr && ci[0] != '\0') || !geist_cache_dir(sizeof dir, "offload", dir)) {
+        return false;
+    }
+    const struct geist_backend *tbe = st->offload->twins->backend;
+    const int w = snprintf(path,
+                           n,
+                           "%s/%016llx-%s.%u-%s.%u.txt",
+                           dir,
+                           (unsigned long long) moe_profile_key(st->gguf),
+                           st->backend->desc->name,
+                           (unsigned) st->backend->desc->caps.calibration_generation,
+                           tbe->desc->name,
+                           (unsigned) tbe->desc->caps.calibration_generation);
+    return w > 0 && (size_t) w < n;
+}
+
+/* Milliseconds of the faster of two prefills of m rows from an empty
+ * session, on the twins (m_min 1) or on the load backend (SIZE_MAX);
+ * negative when a prefill fails. */
+static double offload_time(struct transformer_arch_session *sess, size_t m, size_t m_min) {
+    struct transformer_arch_state *st = sess->model;
+    geist_token_t                  ids[OFFLOAD_CAL_HI];
+    for (size_t i = 0; i < m; i++) {
+        ids[i] = (geist_token_t) ((i * 37 + 5) % st->vocab_size);
+    }
+    st->offload->m_min = m_min;
+    double best        = -1.0;
+    for (int r = 0; r < 2; r++) {
+        transformer_session_reset(sess);
+        const uint64_t t0 = geist_now_ns();
+        if (transformer_prefill_text_batch(sess, m, ids) != GEIST_OK) {
+            return -1.0;
+        }
+        const double ms = (double) (geist_now_ns() - t0) * 1e-6;
+        best            = best < 0.0 || ms < best ? ms : best;
+    }
+    return best;
+}
+
+/* The threshold of `st` with twins attached: from the cache, else measured
+ * (and cached). 0: the twins never pay. Leaves the default where a
+ * measurement fails. */
+static void offload_calibrate(struct transformer_arch_state   *st,
+                              const struct geist_session_opts *opts) {
+    struct transformer_offload *o       = st->offload;
+    const bool                  verbose = geist_env_flag("GEIST_VERBOSE", false);
+    char                        path[1024];
+    const bool                  cached = offload_cache_path(st, sizeof path, path);
+    FILE                       *f      = cached ? fopen(path, "r") : nullptr;
+    if (f != nullptr) {
+        static const char head[]   = "geist offload v1 m_min ";
+        char              line[64] = "", *end = line;
+        const bool        read = fgets(line, sizeof line, f) != nullptr;
+        fclose(f);
+        /* A foreign or cut file is measured over. */
+        const bool          ok  = read && strncmp(line, head, sizeof head - 1) == 0;
+        const unsigned long got = ok ? strtoul(line + sizeof head - 1, &end, 10) : 0;
+        if (ok && end != line + sizeof head - 1 && *end == '\n' && got <= 65536) {
+            o->m_min = (size_t) got;
+            if (verbose) {
+                fprintf(stderr, "geist: offload: threshold %lu rows (%s)\n", got, path);
+            }
+            return;
+        }
+    }
+    struct geist_session_opts so = opts != nullptr ? *opts : (struct geist_session_opts) {0};
+    so.max_seq_len = st->max_seq_len < 2 * OFFLOAD_CAL_HI ? st->max_seq_len : 2 * OFFLOAD_CAL_HI;
+    so.m_max       = 0;
+    const size_t fallback = o->m_min;
+    /* Synthetic tokens are not what the router's profile should count. */
+    struct transformer_moe_profile *prof = st->moe_prof;
+    st->moe_prof                         = nullptr;
+    /* A window shorter than the larger chunk: nothing to measure with. */
+    struct transformer_arch_session *sess =
+            st->max_seq_len >= OFFLOAD_CAL_HI ? transformer_session_alloc(st, &so) : nullptr;
+    double t[2][2] = {{-1.0, -1.0}, {-1.0, -1.0}}; /* [gpu][hi] */
+    if (sess != nullptr && sess->twin_sess != nullptr) {
+        /* The first chunk on each side pays for pipelines and page-ins. */
+        const bool warm = offload_time(sess, OFFLOAD_CAL_LO, 1) >= 0.0 &&
+                          offload_time(sess, OFFLOAD_CAL_LO, SIZE_MAX) >= 0.0;
+        for (size_t g = 0; warm && g < 2; g++) {
+            t[g][0] = offload_time(sess, OFFLOAD_CAL_LO, g == 1 ? 1 : SIZE_MAX);
+            t[g][1] = offload_time(sess, OFFLOAD_CAL_HI, g == 1 ? 1 : SIZE_MAX);
+        }
+    }
+    if (sess != nullptr) {
+        transformer_session_free(st, sess);
+    }
+    st->moe_prof = prof;
+    o->m_min     = fallback;
+    if (t[0][0] < 0.0 || t[0][1] < 0.0 || t[1][0] < 0.0 || t[1][1] < 0.0) {
+        if (verbose) {
+            fprintf(stderr,
+                    "geist: offload: threshold not measured, %zu rows stand (%s)\n",
+                    fallback,
+                    geist_backend_errmsg(st->backend));
+        }
+        return;
+    }
+    const double span = (double) (OFFLOAD_CAL_HI - OFFLOAD_CAL_LO);
+    const double bc = (t[0][1] - t[0][0]) / span, bg = (t[1][1] - t[1][0]) / span;
+    const double ac = t[0][0] - bc * (double) OFFLOAD_CAL_LO;
+    const double ag = t[1][0] - bg * (double) OFFLOAD_CAL_LO;
+    /* Never: the GPU's rows cost as much as the CPU's. Else the crossing,
+     * at least 8 rows (below that a chunk is nearly a decode step). */
+    const double cross = bc > bg ? (ag - ac) / (bc - bg) * 1.1 : -1.0;
+    o->m_min = bc <= bg ? 0 : cross < 8.0 ? 8 : cross > 65536.0 ? 0 : (size_t) (cross + 0.999);
+    if (verbose) {
+        fprintf(stderr,
+                "geist: offload: %zu / %zu rows take %.0f / %.0f ms on %s, %.0f / %.0f ms on %s: "
+                "threshold %zu rows%s\n",
+                OFFLOAD_CAL_LO,
+                OFFLOAD_CAL_HI,
+                t[0][0],
+                t[0][1],
+                st->backend->desc->name,
+                t[1][0],
+                t[1][1],
+                o->twins->backend->desc->name,
+                o->m_min,
+                o->m_min == 0 ? " (the twins never pay)" : "");
+    }
+    if (cached) {
+        char dir[1024];
+        snprintf(dir, sizeof dir, "%s", path);
+        char *slash = strrchr(dir, '/');
+        if (slash != nullptr) {
+            *slash = '\0';
+            geist_cache_mkdirs(dir);
+        }
+        f = fopen(path, "w");
+        if (f != nullptr) {
+            fprintf(f, "geist offload v1 m_min %zu\n", o->m_min);
+            fclose(f);
+        }
+    }
+}
+
+/* GEIST_SPLIT_PREFILL: the whole model on `be`, a CPU backend, and twins of
+ * every layer on the split backend for the large prefill chunks. `gguf` is
+ * consumed; the twins open `src` again. */
+static enum geist_status create_prefill_twins(struct geist_backend            *be,
+                                              struct gguf_ctx                 *gguf,
+                                              const struct gguf_src           *src,
+                                              const struct geist_session_opts *opts,
+                                              struct transformer_arch_state  **out) {
+    if (strncmp(be->desc->name, "cpu_", 4) != 0) {
+        gguf_close(gguf);
+        geist_backend_set_error(be,
+                                GEIST_E_INVALID_ARG,
+                                "transformer: GEIST_SPLIT_PREFILL needs a CPU load backend, not %s",
+                                be->desc->name);
+        return GEIST_E_INVALID_ARG;
+    }
+    enum geist_status s     = transformer_state_create_from_gguf(be, gguf, opts, out);
+    const size_t      m_min = s == GEIST_OK ? offload_m_min(*out, opts->split_backend, true) : 0;
+    if (m_min > 0) {
+        struct gguf_ctx *gguf3 = gguf_src_open(src);
+        if (gguf3 == nullptr) {
+            geist_backend_set_error(be, GEIST_E_FORMAT, "transformer: gguf reopen for the twins");
+            transformer_state_destroy(*out);
+            s = src->path != nullptr ? GEIST_E_FILE_NOT_FOUND : GEIST_E_FORMAT;
+        } else {
+            s = attach_offload(*out, gguf3, opts, m_min); /* destroys *out on failure */
+        }
+        if (s != GEIST_OK) {
+            *out = nullptr;
+        }
+        long v;
+        if (s == GEIST_OK && !(geist_parse_long(getenv("GEIST_OFFLOAD_M_MIN"), &v) && v >= 0)) {
+            offload_calibrate(*out, opts);
+            if ((*out)->offload->m_min == 0) { /* never: the model as if not asked */
+                offload_destroy((*out)->offload);
+                (*out)->offload = nullptr;
+            }
+        }
+    }
+    return s;
+}
+
 /* The state for an opened `gguf` (consumed): whole on `be`, or with the
  * split stage (MoE split, planned or given layer split) and its offload
  * twins, which open `src` again. */
@@ -1981,6 +2258,9 @@ static enum geist_status state_create_opened(struct geist_backend            *be
                                              const struct gguf_src           *src,
                                              const struct geist_session_opts *opts,
                                              struct transformer_arch_state  **out) {
+    if (split_requested(opts) && opts->split_layers == GEIST_SPLIT_PREFILL) {
+        return create_prefill_twins(be, gguf, src, opts, out);
+    }
     if (split_requested(opts) && moe_gpu_is_moe(gguf)) {
         return create_moe_split(be, gguf, opts, out);
     }
@@ -1997,8 +2277,8 @@ static enum geist_status state_create_opened(struct geist_backend            *be
     if (!split_requested(opts)) {
         return transformer_state_create_from_gguf(be, gguf, opts, out);
     }
-    enum geist_status s =
-            state_create_range(be, gguf, opts, opts->split_layers, SIZE_MAX, false, false, out);
+    enum geist_status s = state_create_range(
+            be, gguf, opts, opts->split_layers, SIZE_MAX, false, false, nullptr, out);
     if (s != GEIST_OK) {
         return s;
     }
@@ -2018,7 +2298,7 @@ static enum geist_status state_create_opened(struct geist_backend            *be
         return open_err;
     }
     s                  = attach_split(*out, gguf2, opts);
-    const size_t m_min = s == GEIST_OK ? offload_m_min(*out, opts->split_backend) : 0;
+    const size_t m_min = s == GEIST_OK ? offload_m_min(*out, opts->split_backend, false) : 0;
     if (m_min > 0) {
         struct gguf_ctx *gguf3 = gguf_src_open(src);
         s = gguf3 != nullptr ? attach_offload(*out, gguf3, opts, m_min) : open_err;
@@ -2207,7 +2487,9 @@ void transformer_state_destroy(struct transformer_arch_state *st) {
         safe_free(&p_mtp);
         st->mtp_layers = nullptr;
     }
-    geist_backend_destroy(st->moe_cpu); /* after the experts resolved on it */
+    if (!st->moe_borrowed) {
+        geist_backend_destroy(st->moe_cpu); /* after the experts resolved on it */
+    }
     void *p = st;
     safe_free(&p);
 }
@@ -2550,15 +2832,27 @@ static void twin_session_free(struct transformer_arch_state   *state,
                                 geist_backend_name(tw->backend));
         return GEIST_E_UNSUPPORTED;
     }
-    size_t kv_out = 0;
+    size_t kv_out = 0, kv_layers = 0;
     for (size_t li = st->layer_lo; li < st->n_layers; li++) {
+        if (!transformer_layer_owns_kv(&st->layers[li])) {
+            continue; /* a DeltaNet layer: its state is handed over whole */
+        }
+        kv_layers++;
         kv_out = st->layers[li].kv_out > kv_out ? st->layers[li].kv_out : kv_out;
     }
-    size_t kv_bytes = 0, h_bytes = 0;
-    if (ckd_mul(&kv_bytes, st->n_layers - st->layer_lo, 2 * sess->m_max) ||
-        ckd_mul(&kv_bytes, kv_bytes, kv_out * sizeof(float)) ||
-        ckd_mul(&h_bytes, sess->m_max, st->d_model * sizeof(float))) {
+    size_t kv_bytes = 0, h_bytes = 0, h_rows = 0;
+    if (ckd_mul(&kv_bytes, kv_layers > 0 ? kv_layers : 1, 2 * sess->m_max) ||
+        ckd_mul(&kv_bytes, kv_bytes, (kv_out > 0 ? kv_out : 1) * sizeof(float)) ||
+        ckd_mul(&h_rows, sess->m_max, st->d_model) || ckd_mul(&h_bytes, h_rows, sizeof(float))) {
         return GEIST_E_INVALID_ARG;
+    }
+    /* Without a split stage (GEIST_SPLIT_PREFILL) nothing else staged the
+     * rows that cross between the backends. */
+    if (sess->split_rows == nullptr) {
+        sess->split_rows = heap_alloc_array_aligned(float, h_rows);
+        if (sess->split_rows == nullptr) {
+            return GEIST_E_OOM;
+        }
     }
     const struct geist_backend_vtbl *v = tw->backend->desc->vtbl;
     enum geist_status                s = v->buffer_create(
@@ -2824,6 +3118,13 @@ struct transformer_arch_session *transformer_session_alloc(struct transformer_ar
     }
     if (opts == nullptr || opts->m_max == 0) {
         fit_default_m_max(sess, m_cap);
+        /* Offload: the default chunk is the twins', who run the large
+         * ones; the load backend's own chunks stop at its kernels' limit
+         * (transformer_prefill_chunk). */
+        if (state->offload != nullptr && !state->m_max_from_env &&
+            sess->m_max < state->offload->twins->m_max) {
+            sess->m_max = state->offload->twins->m_max;
+        }
     }
     if (sess->m_max == 0 || sess->m_max > m_cap) {
         geist_backend_set_error(

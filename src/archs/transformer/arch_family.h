@@ -105,6 +105,12 @@ struct transformer_family {
     struct transformer_prefill_delta prefill_delta;
     bool                             towers;
     bool                             fused_residual_norms;
+    /* A GPU that "auto" picked does not take the model whole: its decode
+     * step there is slower than the CPU's (host stages between the
+     * kernels). The model loads on the CPU backend with that GPU as its
+     * prefill twins (GEIST_SPLIT_PREFILL). A named backend runs it as
+     * asked. */
+    bool decode_on_cpu;
     /* The KV cache a session gets when it leaves kv_mode on AUTO and sets
      * no GEIST_KV_* override; GEIST_KV_AUTO = the backend's preference.
      * An F16 request falls back to FP32 on a backend without an F16 cache,

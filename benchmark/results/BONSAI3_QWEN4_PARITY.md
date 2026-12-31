@@ -55,6 +55,30 @@ that parts ways does so at step 45, between two candidates 0.4 logits apart.
 On the F32 fixture of `test_moe_folded_unit` Metal and `cpu_scalar` agree to
 a relative L2 of 5e-6.
 
+## Prefill on Metal, decode on the CPU
+
+`"auto"` (`feat/prefill-twins`): the model on `cpu_neon`, Metal as its
+prefill twins (`GEIST_SPLIT_PREFILL`, [OFFLOAD.md](../../docs/OFFLOAD.md)).
+The threshold measured on this host is 122 rows, so of the three prompts
+only `moe-code.txt` reaches Metal by itself; the other two run on the CPU
+and give `cpu_neon`'s bits. To have them here too they were forced onto
+the twins with `GEIST_OFFLOAD_M_MIN=2`. Against geistlib `cpu_neon`:
+
+| prompt | prefill on | top-1 | top-5 | top-10 | centered cosine | JS (nats) | greedy, identical of 64 |
+|---|---|---|---:|---:|---:|---:|---:|
+| `moe-code.txt` | Metal (by itself) | same | 5/5 | 10/10 | 0.997786 | 0.000791 | 64 |
+| `logit-parity.txt` | Metal (forced) | same | 3/5 | 9/10 | 0.981460 | 0.016555 | 64 |
+| `moe-short.txt` | Metal (forced) | same | 5/5 | 10/10 | 0.998687 | 0.001446 | 27 |
+
+The same distance from `cpu_neon` as Metal alone has (the table above), and
+next to Metal alone the three sit at centered cosine 0.999956 to 0.999971:
+the handover of the recurrent state, the token history and the n-gram ring
+adds nothing that shows. The decode steps after a twin prefill are the
+CPU's, so the greedy run on `moe-short.txt` parts from `cpu_neon`'s at
+another step than Metal's does (27, not 45). On the F32 fixtures of
+`test_prefill_twins_unit` twins on Metal and the CPU alone agree to a
+relative L2 of 2e-6, and twins on a second CPU backend give the CPU's bytes.
+
 ## Speed
 
 `bench_perf_sweep --seq-lens 512 --decode-n 64 --repeats 3` against
@@ -66,6 +90,7 @@ is withdrawn.
 
 | engine | prefill 512 (t/s) | decode 64 (t/s) |
 |---|---:|---:|
+| geistlib `auto` (`cpu_neon`, Metal prefill twins) | 252 to 261 | 26.9 to 27.0 |
 | geistlib `metal` | 256 (255 to 257) | 12.0 |
 | geistlib `cpu_neon` | 159 (141 to 173) | 27.0 |
 | llama.cpp Metal (`-ngl 99`) | 117.6 ± 0.5 | 15.1 ± 0.2 |
@@ -76,7 +101,13 @@ CPU is ahead of it too. Decode: the CPU wins in both engines; geistlib's
 `cpu_neon` is 7 % ahead of llama.cpp's CPU build. On Metal geistlib's decode
 step is the slowest of the four: the residual's steps, the n-gram stage, the
 DeltaNet mix and the experts run on the host, and each waits for the card.
-A session cannot prefill on Metal and decode on the CPU yet.
+
+The `auto` row (`feat/prefill-twins`, two runs in one lock with `cpu_neon`
+alone at 164 / 27.0 beside them, host 92 % idle) takes the better of the
+two for each phase in one session: 2.2x llama.cpp's Metal prefill and 7 %
+over llama.cpp's CPU decode. Its first load measures the threshold (about
+four seconds); a prompt under 122 tokens prefills on the CPU, which is
+faster there (64 tokens: 178 against 146 tok/s).
 
 How the two prefill numbers came about (512 tokens, same host):
 

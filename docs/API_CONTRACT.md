@@ -119,6 +119,14 @@ fall back, and nothing falls back after load: a session created later that
 does not fit fails at create as before. Logits differ in the last bits
 between backends, so code that compares bits names its backend.
 
+A model whose decode step is faster on the CPU than on the GPU `"auto"`
+picked (`qwen4exp`: Qwen4-35B-A3B, Ternary-Bonsai-3) loads the same way on
+the CPU backend, and the GPU stays in use as its prefill twins
+(`GEIST_SPLIT_PREFILL`, [OFFLOAD.md](OFFLOAD.md#prefill-twins-without-a-layer-split)):
+prompts from a measured length on run on the GPU, everything else on the
+CPU. `geist_model_backend_name` is the CPU backend's. Where the twins do
+not load (the GPU's memory budget), the model runs on the CPU alone.
+
 ### Explicitly NOT in the contract
 
 `geist_model_modalities`, `geist_session_attach_audio` / `attach_image` /
