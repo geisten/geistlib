@@ -6,7 +6,9 @@ Both engines read the same GGUF
 arch `qwen4exp`, `PTQ1_0` experts under `prism.hadamard`) and the exact same
 token IDs. No chat template, no sampling.
 
-- geistlib: `feat/ptq1_0-qwen4-bonsai` (`717b8a11`), `cpu_neon`.
+- geistlib: `feat/ptq1_0-qwen4-bonsai` (`717b8a11`), `cpu_neon`, for the
+  comparison with llama.cpp; `feat/qwen4exp-metal` for Metal and the speed
+  table (its `cpu_neon` logits are bit-identical to `717b8a11`'s).
 - llama.cpp: upstream `2bbde6cd1` (2026-12-29), a CPU-only build
   (`-DGGML_METAL=OFF`, Accelerate BLAS) for the numbers below and the
   default Metal build for the second speed row.
@@ -32,24 +34,57 @@ So the three things this file needs — the `PTQ1_0` repack, the rotation of
 the routed experts' inputs, the unmerged `qwen4exp` tensors — compute what
 llama.cpp computes.
 
-## Speed (indicative)
+## Metal against the CPU
 
-`bench_perf_sweep --seq-lens 512 --decode-n 128 --repeats 3` against
-`llama-bench -p 512 -n 128 -r 3`, 8 threads, three alternating rounds under
-the host lock. The host was not idle (about a quarter of the CPU busy with
-other work), so read these as a ranking, not as benchmark numbers; a fourth
-round, taken while the host was still settling, is left out.
+`qwen4exp` on Metal (`feat/qwen4exp-metal`): the same prompts, geistlib
+`metal` against geistlib `cpu_neon`.
 
-| engine | prefill 512 (t/s) | decode 128 (t/s) |
+| prompt | top-1 | top-5 | top-10 | centered cosine | JS (nats) | greedy, identical of 64 |
+|---|---|---:|---:|---:|---:|---:|
+| `logit-parity.txt` | same | 3/5 | 9/10 | 0.981545 | 0.017193 | 64 |
+| `moe-short.txt` | same | 5/5 | 10/10 | 0.998680 | 0.001385 | 45 |
+| `moe-code.txt` | same | 5/5 | 10/10 | 0.997831 | 0.001047 | 64 |
+
+That distance is the model's, not Metal's: `cpu_scalar` against `cpu_neon`,
+two CPU backends of the same library, is as far apart (`logit-parity.txt`:
+cosine 0.986982, 0.016203 nats, and a different top-1, 16 against 19, two
+candidates 0.3 logits apart; `moe-short.txt`: 0.999593), and Metal is closer
+to `cpu_scalar` than `cpu_neon` is on the first prompt (0.990865). Top-8 of
+256 routing turns a rounding difference into another expert. The greedy run
+that parts ways does so at step 45, between two candidates 0.4 logits apart.
+On the F32 fixture of `test_moe_folded_unit` Metal and `cpu_scalar` agree to
+a relative L2 of 5e-6.
+
+## Speed
+
+`bench_perf_sweep --seq-lens 512 --decode-n 64 --repeats 3` against
+`llama-bench -p 512 -n 64 -r 3`, 8 threads, one after the other under the
+host lock, `feat/qwen4exp-metal`. The host was 76 to 83 % idle between the
+runs, so these are not quiet-machine numbers; an earlier table here, taken
+with a quarter of the CPU busy, had every CPU row at about half of these and
+is withdrawn.
+
+| engine | prefill 512 (t/s) | decode 64 (t/s) |
 |---|---:|---:|
-| geistlib `cpu_neon` | 55.3 / 56.2 / 58.5 | 21.5 / 21.6 / 22.4 |
-| llama.cpp CPU (`-ngl 0`) | 49.9 / 59.4 / 60.3 | 12.4 / 13.6 / 14.5 |
-| llama.cpp Metal (`-ngl 99`) | 102.2 / 105.4 / 105.7 | 9.2 / 9.8 / 10.0 |
+| geistlib `metal` | 256 (255 to 257) | 12.0 |
+| geistlib `cpu_neon` | 159 (141 to 173) | 27.0 |
+| llama.cpp Metal (`-ngl 99`) | 117.6 ± 0.5 | 15.1 ± 0.2 |
+| llama.cpp CPU (`-ngl 0`) | 80.3 ± 1.1 | 25.3 ± 0.4 |
 
-Decode: geistlib on the CPU is about 1.6x llama.cpp on the CPU and 2.2x
-llama.cpp on Metal. Prefill: llama.cpp on Metal is about 1.9x geistlib;
-the two CPU paths are within a few percent. geistlib has no GPU path for
-`qwen4exp` on macOS, and its folded experts stay on the CPU everywhere.
+Prefill: geistlib on Metal is 2.2x llama.cpp on Metal, and geistlib on the
+CPU is ahead of it too. Decode: the CPU wins in both engines; geistlib's
+`cpu_neon` is 7 % ahead of llama.cpp's CPU build. On Metal geistlib's decode
+step is the slowest of the four: the residual's steps, the n-gram stage, the
+DeltaNet mix and the experts run on the host, and each waits for the card.
+A session cannot prefill on Metal and decode on the CPU yet.
+
+How the two prefill numbers came about (512 tokens, same host):
+
+| change | `metal` | `cpu_neon` |
+|---|---:|---:|
+| `qwen4exp` allowed on Metal | 42 | 121 to 129 |
+| experts' rows handed to the CPU kernels in pieces of their row limit | 175 | same |
+| hyper-connection host loops spread over the threads | 256 to 261 | 159 to 163 |
 
 ## Reproduction
 

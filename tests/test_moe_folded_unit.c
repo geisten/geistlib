@@ -20,7 +20,12 @@
  *     and token by token with GEIST_MOE_SPLIT=0 (one thread an expert);
  *   - the folded weights without the keys: nothing rotates, and the
  *     logits must differ (relative L2 > 0.05) — what the first check would
- *     pass on if the fold were too small to matter.
+ *     pass on if the fold were too small to matter;
+ *   - on Metal, where the folded experts stay on the model's CPU backend
+ *     (moe_cpu): a 200-token prompt in one call, so every expert kernel
+ *     gets more rows than cpu_neon's take a call (GEIST_QUANT_M_CAP, 128)
+ *     and blk_moe_ffn has to hand them over in pieces, against the
+ *     unfolded model on cpu_scalar.
  */
 #define _POSIX_C_SOURCE 200809L /* setenv */
 #include "model_fixtures.h"
@@ -36,11 +41,12 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { N_PROMPT = 21, MAX_VOCAB = 1024 };
+enum { N_PROMPT = 21, N_WIDE = 200, MAX_VOCAB = 1024 };
 
 static struct tf_vocab g_vocab;
 
 static const struct geist_session_opts OPTS = {.top_p = 1.0f, .m_max = 8, .max_seq_len = 256};
+static const struct geist_session_opts WIDE = {.top_p = 1.0f, .m_max = 256, .max_seq_len = 256};
 
 /* test_qwen35moe_unit's model; block 16 divides the residual's 64 and the
  * experts' 32, two widths with a sign vector each. */
@@ -66,21 +72,24 @@ static struct mf_qwen35 geom(uint32_t fold, bool keys) {
                                .fold_no_keys = !keys};
 }
 
-/* Next-token logits of model `c` on `be` after the prompt, `step` tokens
- * a call. */
-static bool
-run(const struct mf_qwen35 *c, struct geist_backend *be, size_t step, float out[static MAX_VOCAB]) {
+/* Next-token logits of model `c` on `be` after an n-token prompt, `step`
+ * tokens a call. */
+static bool run_n(const struct mf_qwen35          *c,
+                  struct geist_backend            *be,
+                  const struct geist_session_opts *opts,
+                  size_t                           n,
+                  size_t                           step,
+                  float                            out[static MAX_VOCAB]) {
     struct tf_buf         g = mf_qwen35_gguf(c);
     struct geist_model   *m = nullptr;
     struct geist_session *s = nullptr;
-    geist_token_t         ids[N_PROMPT];
-    for (size_t i = 0; i < N_PROMPT; i++)
+    geist_token_t         ids[N_WIDE];
+    for (size_t i = 0; i < n; i++)
         ids[i] = (geist_token_t) ((i * 37 + 5) % g_vocab.n_tok);
     bool ok = geist_model_load_from_memory(g.b, g.n, be, &m) == GEIST_OK &&
-              geist_session_create(m, be, &OPTS, &s) == GEIST_OK;
-    for (size_t i = 0; ok && i < N_PROMPT; i += step)
-        ok = geist_session_prefill_tokens(s, N_PROMPT - i < step ? N_PROMPT - i : step, ids + i) ==
-             GEIST_OK;
+              geist_session_create(m, be, opts, &s) == GEIST_OK;
+    for (size_t i = 0; ok && i < n; i += step)
+        ok = geist_session_prefill_tokens(s, n - i < step ? n - i : step, ids + i) == GEIST_OK;
     size_t       nl = 0;
     const float *lg = ok ? geist_session_peek_logits(&nl, s) : nullptr;
     ok              = lg != nullptr && nl == g_vocab.n_tok;
@@ -95,6 +104,11 @@ run(const struct mf_qwen35 *c, struct geist_backend *be, size_t step, float out[
     geist_model_destroy(m);
     free(g.b);
     return ok;
+}
+
+static bool
+run(const struct mf_qwen35 *c, struct geist_backend *be, size_t step, float out[static MAX_VOCAB]) {
+    return run_n(c, be, &OPTS, N_PROMPT, step, out);
 }
 
 static double rel_l2(const float *a, const float *b) {
@@ -162,6 +176,35 @@ static int check_backend(const char *name) {
     return fails;
 }
 
+/* The folded model on Metal, its whole prompt one chunk, against the
+ * unfolded one on cpu_scalar. */
+static int check_metal_wide(void) {
+    struct geist_backend *gpu = nullptr, *cpu = nullptr;
+    if (geist_backend_create("metal", nullptr, nullptr, &gpu) != GEIST_OK ||
+        geist_backend_create("cpu_scalar", nullptr, nullptr, &cpu) != GEIST_OK) {
+        printf("skip metal: not in this build, or no device\n");
+        geist_backend_destroy(gpu);
+        return 0;
+    }
+    static float           plain[MAX_VOCAB], folded[MAX_VOCAB];
+    const struct mf_qwen35 c_plain = geom(0, false), c_fold = geom(16, true);
+    int                    fails = 0;
+    if (run_n(&c_plain, cpu, &OPTS, N_WIDE, 8, plain) &&
+        run_n(&c_fold, gpu, &WIDE, N_WIDE, N_WIDE, folded)) {
+        const double e = rel_l2(folded, plain), c = cosine(folded, plain);
+        printf("metal, %d tokens in one call: folded vs cpu_scalar unfolded relative L2 %.3g, "
+               "cosine %.6f\n",
+               N_WIDE,
+               e,
+               c);
+        fails += geist_expect(e <= 1e-3, "metal, experts on the CPU: the unfolded logits");
+    } else
+        fails += geist_expect(false, "the folded model runs on metal");
+    geist_backend_destroy(gpu);
+    geist_backend_destroy(cpu);
+    return fails;
+}
+
 int main(void) {
     /* No profile cache in the user's home (#165). */
     setenv("GEIST_MOE_PROFILE_CACHE", "0", 1);
@@ -171,6 +214,7 @@ int main(void) {
         const char *const cpus[] = {"cpu_scalar", "cpu_neon", "cpu_x86"};
         for (size_t i = 0; i < sizeof cpus / sizeof cpus[0]; i++)
             fails += check_backend(cpus[i]);
+        fails += check_metal_wide();
     }
     if (fails == 0)
         printf("PASS test_moe_folded_unit\n");

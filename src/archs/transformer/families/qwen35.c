@@ -596,9 +596,12 @@ TRANSFORMER_FAMILY(qwen35moe,
  * At most 2048 visible tokens it picks every one of them, so dense causal
  * attention computes the same thing; the window is capped there until the
  * indexer is in. The MTP head and the vision tower are separate
- * files and are not loaded. CPU backends and Vulkan (experts split
- * between the CPU and the card, moe_gpu.c); the residual, the n-gram stage
- * and the sigmoid DeltaNet gate run on the host for now.
+ * files and are not loaded. Every backend: Vulkan has the residual's
+ * steps as kernels and splits the experts between the CPU and the card
+ * (moe_gpu.c); elsewhere the residual, and everywhere the n-gram stage, run
+ * on the host. Metal has no sigmoid DeltaNet gate (its mix is the host's)
+ * and no kernels for the residual yet: its prefill is ahead of the CPU's,
+ * its decode step, a wait for the card at every host stage, behind it.
  */
 
 constexpr size_t QWEN4EXP_DENSE_MAX = 2048; /* indexer.top_k: QSA == dense up to here */
@@ -875,13 +878,16 @@ static bool populate_layers_qwen4exp(struct transformer_arch_state *st) {
 [[nodiscard]] static enum geist_status qwen4exp_wire_layer(struct transformer_arch_state    *st,
                                                            struct gguf_ctx                  *gguf,
                                                            struct transformer_layer_weights *L) {
-    /* ponytail: Metal next; its unified memory gains nothing from the
-     * expert split this port is for. */
-    if (strncmp(st->backend->desc->name, "cpu_", 4) != 0 &&
-        strcmp(st->backend->desc->name, "vulkan") != 0) {
+    /* ponytail: "auto" keeps this family on the CPU. A session cannot
+     * prefill on the card and decode on the CPU yet, and Metal's decode
+     * step is under half the CPU's (12 against 27 tok/s, Bonsai-3 on an M1
+     * Max). Naming the backend runs it there. Goes once a session can
+     * change backend between the two. */
+    if (st->backend->auto_cpu) {
         geist_backend_set_error(st->backend,
                                 GEIST_E_UNSUPPORTED,
-                                "qwen4exp: runs on a CPU backend or Vulkan so far, not %s",
+                                "qwen4exp: decode is faster on the CPU; name the backend to "
+                                "run it on %s",
                                 st->backend->desc->name);
         return GEIST_E_UNSUPPORTED;
     }
