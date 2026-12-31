@@ -8,7 +8,9 @@
  *      negative number of magnitude below 1e-30. gcc's -ffast-math expf
  *      (libmvec) returned NaN past -88.72; the old scalar clamp in front of
  *      the next linear happened to hide it on x86.
- *   2. clamp_fp32 holds finite values inside [lo, hi] and keeps the ones
+ *   2. glu_fp32 with gates over [-1000, 40]: the same bounds against
+ *      a / (1 + e^-b) (its sigmoid had the NaN too).
+ *   3. clamp_fp32 holds finite values inside [lo, hi] and keeps the ones
  *      already inside bit for bit, at lengths around the NEON 16-block.
  *
  * Hermetic: no fixtures.
@@ -51,6 +53,23 @@ int main(void) {
     }
     fails += geist_expect(bad == 0, "silu_fp32 finite and close to x / (1 + e^-x) on [-1000, 40]");
 
+    static float ab[2 * N], out[N];
+    for (size_t i = 0; i < N; i++) {
+        ab[i]     = (float) (i % 7) - 3.0f;
+        ab[N + i] = -1000.0f + 1040.0f * (float) i / (float) (N - 1);
+        ref[i]    = (float) ((double) ab[i] / (1.0 + exp(-(double) ab[N + i])));
+    }
+    glu_fp32(1, N, ab, out);
+    bad = 0;
+    for (size_t i = 0; i < N; i++) {
+        const double d = fabs((double) out[i] - (double) ref[i]);
+        if (!finite_bits(out[i]) || d > 1e-30 + 1e-6 * fabs((double) ref[i])) {
+            if (bad++ < 5)
+                fprintf(stderr, "glu[%zu]: got %g want %g\n", i, (double) out[i], (double) ref[i]);
+        }
+    }
+    fails += geist_expect(bad == 0, "glu_fp32 finite and close to a / (1 + e^-b) on [-1000, 40]");
+
     static const size_t lens[] = {1, 15, 16, 17, 33, 1023};
     for (size_t k = 0; k < sizeof lens / sizeof lens[0]; k++) {
         static float y[1024], y0[1024];
@@ -68,6 +87,6 @@ int main(void) {
         fails += geist_expect(off == 0, "clamp_fp32 matches the scalar clamp bit for bit");
     }
     if (fails == 0)
-        printf("PASS: silu_fp32 finite past the exp overflow, clamp_fp32 exact\n");
+        printf("PASS: silu_fp32 and glu_fp32 finite past the exp overflow, clamp_fp32 exact\n");
     return fails ? GEIST_TEST_FAIL : GEIST_TEST_PASS;
 }

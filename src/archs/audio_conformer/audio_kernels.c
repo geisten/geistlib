@@ -1,6 +1,7 @@
 #include "audio_kernels.h"
 #include "encoder_internal.h" /* HEAD_DIM + head-primitive decls */
 #include "env.h"
+#include "sigmoid.h"
 
 #include <math.h>
 #include <stdatomic.h>
@@ -145,7 +146,7 @@ void glu_fp32(size_t batch, size_t d, const float *x, float *y) {
         const float *xb = xa + d;
         float       *yb = y + b * d;
         for (size_t i = 0; i < d; i++) {
-            yb[i] = xa[i] * (1.0f / (1.0f + expf(-xb[i])));
+            yb[i] = xa[i] * sigmoidf(xb[i]);
         }
     }
 }

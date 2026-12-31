@@ -7,6 +7,8 @@
  *                   tokenizer_fixtures.h;
  *   mf_qwen35_gguf  a Qwen3.5-style hybrid: gated-DeltaNet blocks with a
  *                   softmax attention block every `interval` blocks;
+ *   mf_qwen4exp_gguf a Qwen4: that hybrid with hyper-connections, experts
+ *                   and an n-gram embedding stage;
  *   mf_qwen3moe_gguf a Qwen3-MoE: Qwen3 attention, a mixture-of-experts FFN;
  *   mf_gemma4_gguf  a Gemma 4: sliding-window and full layers, the last ones
  *                   KV-shared, per-layer embeddings.
@@ -570,6 +572,164 @@ static inline struct tf_buf mf_qwen35_gguf(const struct mf_qwen35 *c) {
     tf_f32(&o, 1e-6f);
     tf_tokenizer_kv(&o, c->tok, "gpt2", true);
     mf_write_tensors(&o, &ts, c->seed);
+    return o;
+}
+
+/* ---- qwen4exp ------------------------------------------------------------- */
+
+/* Qwen4 geometry (qwen4exp.* keys): the blocks of `q` (experts > 0, its
+ * qwen35moe knobs unused) with hc residual streams whose mixers have rank
+ * hc_rank, and before DeltaNet layer ple_layer an n-gram stage: ngram - 1
+ * hash heads of ple_vocab rows of ple_dim, a causal conv of ple_conv taps
+ * dilated by ngram, so it reads (ple_conv - 1) * ngram positions back.
+ * gate_scale (0: 1) widens the draws of the tensors whose output a sigmoid
+ * takes: the mixers' up and inject, the attention's q+gate, the DeltaNet's
+ * qkv+gate. Weights as mf_qwen35. */
+struct mf_qwen4exp {
+    struct mf_qwen35 q;
+    uint32_t         hc, hc_rank, ngram, ple_layer, ple_vocab, ple_dim, ple_conv;
+    float            gate_scale;
+};
+
+static inline void mf_key_u32s(struct tf_buf *o, const char *key, size_t n, const uint32_t *v) {
+    mf_key(o, key, TF_GGUF_ARRAY);
+    tf_u32(o, TF_GGUF_UINT32);
+    tf_u64(o, n);
+    for (size_t i = 0; i < n; i++)
+        tf_u32(o, v[i]);
+}
+
+static inline struct tf_buf mf_qwen4exp_gguf(const struct mf_qwen4exp *c) {
+    const struct mf_qwen35 *q         = &c->q;
+    const uint64_t          d         = q->d_model;
+    const uint64_t          wide      = c->hc * d;
+    const uint64_t          q_out     = (uint64_t) q->heads * q->head_dim;
+    const uint64_t          kv_out    = (uint64_t) q->kv_heads * q->head_dim;
+    const uint64_t          value_dim = (uint64_t) q->dn_v_heads * q->dn_head_v;
+    const uint64_t          conv_dim  = 2 * (uint64_t) q->dn_k_heads * q->dn_head_k + value_dim;
+    const uint64_t          ple_in    = (uint64_t) (c->ngram - 1) * c->ple_dim;
+    const float             gate      = c->gate_scale != 0.0f ? c->gate_scale : 1.0f;
+    struct mf_tensors       ts        = {0};
+    mf_add(&ts, d, q->tok->n_tok, MF_RAND, "token_embd.weight"); /* tied lm_head */
+    mf_add(&ts,
+           c->ple_dim,
+           (uint64_t) (c->ngram - 1) * c->ple_vocab,
+           MF_RAND,
+           "per_layer_token_embd.weight");
+    mf_add(&ts, wide, 0, MF_ONE, "output_hc_norm.weight");
+    mf_add(&ts, wide, c->hc_rank, MF_RAND, "output_hc_down.weight");
+    mf_add(&ts, c->hc_rank, wide, MF_RAND, "output_hc_up.weight");
+    ts.t[ts.n - 1].scale = gate;
+    for (uint32_t l = 0; l < q->layers; l++) {
+        for (int m = 0; m < 2; m++) {
+            const char *const which = m == 0 ? "attn" : "ffn";
+            mf_add(&ts, wide, 0, MF_ONE, "blk.%u.hc_%s_norm.weight", l, which);
+            mf_add(&ts,
+                   wide,
+                   c->hc_rank + c->hc,
+                   MF_RAND,
+                   "blk.%u.hc_%s_down_inject.weight",
+                   l,
+                   which);
+            ts.t[ts.n - 1].scale = gate;
+            mf_add(&ts, c->hc_rank, wide, MF_RAND, "blk.%u.hc_%s_up.weight", l, which);
+            ts.t[ts.n - 1].scale = gate;
+        }
+        if ((l + 1) % q->interval == 0) {
+            mf_add(&ts, q->head_dim, 0, MF_ONE, "blk.%u.attn_q_norm.weight", l);
+            mf_add(&ts, q->head_dim, 0, MF_ONE, "blk.%u.attn_k_norm.weight", l);
+            mf_add(&ts, d, 2 * q_out, MF_RAND, "blk.%u.attn_q.weight", l); /* + gate */
+            ts.t[ts.n - 1].scale = gate;
+            mf_add(&ts, d, kv_out, MF_RAND, "blk.%u.attn_k.weight", l);
+            mf_add(&ts, d, kv_out, MF_RAND, "blk.%u.attn_v.weight", l);
+            mf_add(&ts, q_out, d, MF_RAND, "blk.%u.attn_output.weight", l);
+        } else {
+            mf_add(&ts, d, conv_dim + value_dim, MF_RAND, "blk.%u.attn_qkv_gate.weight", l);
+            ts.t[ts.n - 1].scale = gate;
+            mf_add(&ts, q->dn_conv, conv_dim, MF_RAND, "blk.%u.ssm_conv1d.weight", l);
+            mf_add(&ts, d, 2 * q->dn_v_heads, MF_RAND, "blk.%u.ssm_beta_alpha.weight", l);
+            mf_add(&ts, q->dn_v_heads, 0, MF_NEG_ONE, "blk.%u.ssm_a", l);
+            mf_add(&ts, q->dn_v_heads, 0, MF_ZERO, "blk.%u.ssm_dt.bias", l);
+            mf_add(&ts, q->dn_head_v, 0, MF_ONE, "blk.%u.ssm_norm.weight", l);
+            mf_add(&ts, value_dim, d, MF_RAND, "blk.%u.ssm_out.weight", l);
+        }
+        if (l == c->ple_layer) {
+            mf_add(&ts, ple_in, wide, MF_RAND, "blk.%u.ple_key.weight", l);
+            mf_add(&ts, ple_in, d, MF_RAND, "blk.%u.ple_value.weight", l);
+            mf_add(&ts, wide, 0, MF_ONE, "blk.%u.ple_norm_key.weight", l);
+            mf_add(&ts, wide, 0, MF_ONE, "blk.%u.ple_norm_query.weight", l);
+            mf_add(&ts, wide, 0, MF_ONE, "blk.%u.ple_norm_conv.weight", l);
+            mf_add(&ts, c->ple_conv, wide, MF_RAND, "blk.%u.ple_conv1d.weight", l);
+        }
+        mf_add(&ts, d, q->experts, MF_RAND, "blk.%u.ffn_gate_inp.weight", l);
+        mf_add(&ts, d, q->ffn, MF_RAND, "blk.%u.ffn_gate_exps.weight", l);
+        ts.t[ts.n - 1].ne2 = q->experts;
+        mf_add(&ts, d, q->ffn, MF_RAND, "blk.%u.ffn_up_exps.weight", l);
+        ts.t[ts.n - 1].ne2 = q->experts;
+        mf_add(&ts, q->ffn, d, MF_RAND, "blk.%u.ffn_down_exps.weight", l);
+        ts.t[ts.n - 1].ne2 = q->experts;
+        mf_add(&ts, d, 0, MF_RAND, "blk.%u.ffn_gate_inp_shexp.weight", l);
+        mf_add(&ts, d, q->ffn, MF_RAND, "blk.%u.ffn_gate_shexp.weight", l);
+        mf_add(&ts, d, q->ffn, MF_RAND, "blk.%u.ffn_up_shexp.weight", l);
+        mf_add(&ts, q->ffn, d, MF_RAND, "blk.%u.ffn_down_shexp.weight", l);
+    }
+    const struct {
+        const char *key;
+        uint32_t    v;
+    } u32[] = {
+            {"qwen4exp.block_count", q->layers},
+            {"qwen4exp.embedding_length", q->d_model},
+            {"qwen4exp.attention.head_count", q->heads},
+            {"qwen4exp.attention.head_count_kv", q->kv_heads},
+            {"qwen4exp.attention.key_length", q->head_dim},
+            {"qwen4exp.rope.dimension_count", q->rope_dims},
+            {"qwen4exp.full_attention_interval", q->interval},
+            {"qwen4exp.ssm.group_count", q->dn_k_heads},
+            {"qwen4exp.ssm.time_step_rank", q->dn_v_heads},
+            {"qwen4exp.ssm.state_size", q->dn_head_k},
+            {"qwen4exp.ssm.inner_size", q->dn_v_heads * q->dn_head_v},
+            {"qwen4exp.ssm.conv_kernel", q->dn_conv},
+            {"qwen4exp.expert_feed_forward_length", q->ffn},
+            {"qwen4exp.expert_shared_feed_forward_length", q->ffn},
+            {"qwen4exp.expert_count", q->experts},
+            {"qwen4exp.expert_used_count", q->used},
+            {"qwen4exp.hyper_connection.count", c->hc},
+            {"qwen4exp.hyper_connection.low_rank", c->hc_rank},
+            {"qwen4exp.ple.ngram_size", c->ngram},
+            {"qwen4exp.ple.heads_per_ngram", 1},
+            {"qwen4exp.ple.eos_token_id", 0},
+            {"qwen4exp.ple.conv_kernel", c->ple_conv},
+            {"qwen4exp.embedding_length_per_layer_input", c->ple_dim},
+    };
+    constexpr size_t N_U32   = sizeof u32 / sizeof u32[0];
+    const uint32_t   mult[4] = {3, 5, 7, 11};
+    uint32_t         off[3], voc[3]; /* ngram <= 4 */
+    for (uint32_t h = 0; h < 3; h++) {
+        off[h] = h * c->ple_vocab;
+        voc[h] = c->ple_vocab;
+    }
+
+    struct tf_buf o = {0};
+    tf_put(&o, "GGUF", 4);
+    tf_u32(&o, 3);
+    tf_u64(&o, ts.n);
+    tf_u64(&o, 1 + N_U32 + 4 + 2 + TF_TOKENIZER_KEYS);
+    mf_key(&o, "general.architecture", TF_GGUF_STRING);
+    tf_gstr(&o, "qwen4exp", 8);
+    for (size_t i = 0; i < N_U32; i++) {
+        mf_key(&o, u32[i].key, TF_GGUF_UINT32);
+        tf_u32(&o, u32[i].v);
+    }
+    mf_key_u32s(&o, "qwen4exp.ple.layers", 1, &c->ple_layer);
+    mf_key_u32s(&o, "qwen4exp.ple.layer_multipliers", c->ngram, mult);
+    mf_key_u32s(&o, "qwen4exp.ple.head_offsets", c->ngram - 1, off);
+    mf_key_u32s(&o, "qwen4exp.ple.head_vocab_sizes", c->ngram - 1, voc);
+    mf_key(&o, "qwen4exp.rope.freq_base", TF_GGUF_FLOAT32);
+    tf_f32(&o, 10000000.0f);
+    mf_key(&o, "qwen4exp.attention.layer_norm_rms_epsilon", TF_GGUF_FLOAT32);
+    tf_f32(&o, 1e-6f);
+    tf_tokenizer_kv(&o, q->tok, "gpt2", true);
+    mf_write_tensors(&o, &ts, q->seed);
     return o;
 }
 
