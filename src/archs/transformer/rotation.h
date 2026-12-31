@@ -17,6 +17,12 @@
  *   attention: the normed input of attn_q/k/v and the input of attn_output;
  *   FFN: the normed input of ffn_gate/up and the input of ffn_down;
  * plus the final-norm output into output.weight.
+ *
+ * A mixture of experts may instead fold its routed experts alone
+ * (ffn_{gate,up,down}_exps of every layer, nothing else; Ternary-Bonsai-3
+ * on Qwen4-35B-A3B). Then only blk_moe_ffn rotates: the rows gathered for
+ * the routed experts before gate / up, and their activation before down.
+ * The router and the shared expert read the block's input as it is.
  */
 #pragma once
 
@@ -51,6 +57,13 @@ void transformer_rotation_release(struct transformer_arch_state *st);
                                                    bool                                 inverse,
                                                    struct geist_buffer                 *x,
                                                    struct geist_buffer                 *y);
+
+/* A file that folds its routed experts alone (st->rotation.experts):
+ * y = H(S x) in place over `rows` host rows of `width`, the input of the
+ * experts' gate and up (width = the residual's) or of their down (the
+ * activation's). No-op success for every other model. */
+[[nodiscard]] enum geist_status transformer_rotate_expert_rows(
+        const struct transformer_arch_state *st, size_t rows, size_t width, float *x);
 
 /* The common case: forward, in place, no grouped-value permutation. */
 [[nodiscard]] static inline enum geist_status

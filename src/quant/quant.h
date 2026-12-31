@@ -217,6 +217,22 @@ constexpr size_t PQ2_0_BLOCK_ELEMS = 128;
 constexpr size_t PQ2_0_BLOCK_BYTES = 34;
 void             dequant_pq2_0_row(size_t n_elems, const void *blocks, float out[static n_elems]);
 
+/* PTQ1_0 block (PrismML, ggml type 143): 128 elements, 28 bytes, 1.75 bpw.
+ *   qs[24]: 5 trits per byte, 120 elements; qh[2]: 4 trits per byte, 8;
+ *   d: fp16 scale (LAST).
+ * Trit n of byte q is ((uint8_t) (q * 3^n) * 3) >> 8, value (trit - 1) * d.
+ * Element order: trit n of qs[0..16) at n * 16 + m, of qs[16..24) at
+ * 80 + n * 8 + m, of qh[0..2) at 120 + n * 2 + h (dequantize_row_ptq1_0 in
+ * PrismML-Eng/llama.cpp).
+ *
+ * ptq1_0_to_pq2_0 rewrites n_blocks of them as PQ2_0 blocks of the same
+ * elements: the trit is PQ2_0's code and the scale's bits are copied, so
+ * both dequantize to the same floats. src: n_blocks * PTQ1_0_BLOCK_BYTES,
+ * dst: n_blocks * PQ2_0_BLOCK_BYTES, not overlapping. */
+constexpr size_t PTQ1_0_BLOCK_ELEMS = 128;
+constexpr size_t PTQ1_0_BLOCK_BYTES = 28;
+void             ptq1_0_to_pq2_0(size_t n_blocks, const uint8_t *src, uint8_t *dst);
+
 /* I2_S super-block (Microsoft bitnet.cpp's BitNet b1.58 format): 256
  * elements, 64 bytes, 2.0 bpw, four 2-bit trit fields per byte. Unlike
  * TQ2_0 there is NO per-block scale — a SINGLE f32 per-TENSOR scale sits

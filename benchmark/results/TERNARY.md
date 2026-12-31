@@ -375,7 +375,8 @@ brings its own pool, while llama.cpp calls it once from one thread.
   of `m_max` 128 as the Mac default; an fp16-AMX (BNNS)
   spike for the prefill GEMM.
 - `PTQ1_0` (1.75 bpw): slower to unpack than `PQ2_0` on Apple silicon per
-  PrismML; not planned.
+  PrismML; no kernels planned. MoE expert tensors stored as `PTQ1_0` load
+  repacked to `PQ2_0` (Ternary-Bonsai-3-35B-A3B).
 
 ## Measurement protocol
 

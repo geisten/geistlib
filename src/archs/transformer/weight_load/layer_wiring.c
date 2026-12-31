@@ -24,6 +24,8 @@
 #include "gguf_reader.h"
 #include "checked.h"
 #include "heap.h"
+#include "par.h"
+#include "quant.h"
 
 #include <geist.h>
 #include <geist_backend.h>
@@ -288,6 +290,55 @@ enum geist_status load_layer_matrix_rope_il(struct transformer_arch_state    *st
     return load_layer_proj_rope_il(st, gguf, L, name, n_out, n_in, group, 0, out_view, out_weight);
 }
 
+/* ptq1_0_to_pq2_0 over blocks [b0, b1), for geist_par_for. */
+struct ptq1_0_job {
+    const uint8_t *src;
+    uint8_t       *dst;
+};
+
+static void ptq1_0_repack_range(void *ctx, size_t b0, size_t b1) {
+    const struct ptq1_0_job *j = ctx;
+    ptq1_0_to_pq2_0(b1 - b0, j->src + b0 * PTQ1_0_BLOCK_BYTES, j->dst + b0 * PQ2_0_BLOCK_BYTES);
+}
+
+/* A PTQ1_0 tensor t behind *buf, as PQ2_0: the same codes and scales in
+ * the format the kernels read (quant.h). *buf becomes a buffer over host
+ * memory the layer owns (L->repacked), aliased like the mapping it
+ * replaces, and *nbytes its size.
+ * ponytail: a second copy of the tensor, 34 bytes a block for the file's
+ * 28, written at every load; kernels that read PTQ1_0 in place would
+ * save both, at a base-3 decode per weight byte. */
+[[nodiscard]] static enum geist_status repack_ptq1_0(struct transformer_arch_state    *st,
+                                                     struct gguf_ctx                  *gguf,
+                                                     struct transformer_layer_weights *L,
+                                                     const char                       *name,
+                                                     const struct gguf_tensor_t       *t,
+                                                     struct geist_buffer             **buf,
+                                                     size_t                           *nbytes) {
+    struct geist_backend            *be     = st->backend;
+    const struct geist_backend_vtbl *v      = be->desc->vtbl;
+    const size_t                     blocks = t->nbytes / PTQ1_0_BLOCK_BYTES;
+    size_t                           bytes  = 0;
+    v->buffer_destroy(be, *buf);
+    *buf = nullptr;
+    if (L->n_repacked == sizeof L->repacked / sizeof L->repacked[0] ||
+        t->nbytes % PTQ1_0_BLOCK_BYTES != 0 || ckd_mul(&bytes, blocks, PQ2_0_BLOCK_BYTES)) {
+        geist_backend_set_error(be, GEIST_E_FORMAT, "transformer: '%s' cannot be repacked", name);
+        return GEIST_E_FORMAT;
+    }
+    uint8_t *dst = heap_alloc_large(bytes, 64);
+    if (dst == nullptr) {
+        geist_backend_set_error(be, GEIST_E_OOM, "transformer: no memory to repack '%s'", name);
+        return GEIST_E_OOM;
+    }
+    L->repacked[L->n_repacked++] = dst;
+    struct ptq1_0_job job        = {.src = (const uint8_t *) t->data, .dst = dst};
+    geist_par_for(blocks, ptq1_0_repack_range, &job);
+    gguf_release_range(gguf, t->data, t->nbytes); /* read for the last time */
+    *nbytes = bytes;
+    return v->buffer_create_aliased(be, dst, bytes, GEIST_BUFFER_WEIGHT, buf);
+}
+
 /* load_layer_experts and load_layer_slices: the 3-D tensor `name` as
  * n_experts projections (+ `shared`, nullable, as one more), each resolved
  * on the state's backend unless `resolve` is false. */
@@ -318,12 +369,21 @@ enum geist_status load_layer_matrix_rope_il(struct transformer_arch_state    *st
     if (s != GEIST_OK) {
         return s;
     }
+    gguf_dtype_t gdt    = t->dtype;
+    size_t       nbytes = t->nbytes;
+    if (gdt == GGUF_TYPE_PTQ1_0) {
+        s   = repack_ptq1_0(st, gguf, L, name, t, &buf, &nbytes);
+        gdt = GGUF_TYPE_PQ2_0;
+        if (s != GEIST_OK) {
+            return s;
+        }
+    }
     s = layer_keep(st, L, buf, name);
     if (s != GEIST_OK) {
         return s;
     }
-    const struct dtype_map_entry dm = map_gguf_dtype(t->dtype);
-    if (!dm.supported || t->nbytes % n_experts != 0) {
+    const struct dtype_map_entry dm = map_gguf_dtype(gdt);
+    if (!dm.supported || nbytes % n_experts != 0) {
         geist_backend_set_error(be,
                                 GEIST_E_UNSUPPORTED,
                                 "transformer: '%s' (%s) cannot be split into %zu slices",
@@ -334,7 +394,7 @@ enum geist_status load_layer_matrix_rope_il(struct transformer_arch_state    *st
     }
     /* Every quantized format packs whole rows, so expert e's [n_out, n_in]
      * matrix is the e-th equal slice of the tensor's bytes. */
-    const size_t         eb      = t->nbytes / n_experts;
+    const size_t         eb      = nbytes / n_experts;
     const size_t         slots   = n_experts + (shared != nullptr);
     struct geist_tensor *views   = heap_calloc_array_aligned(struct geist_tensor, slots);
     struct geist_weight *weights = heap_calloc_array_aligned(struct geist_weight, slots);

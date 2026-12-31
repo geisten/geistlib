@@ -123,6 +123,7 @@ static const struct dtype_row_t DTYPE_ROWS[] = {
          "I2_S",
          GEIST_DTYPE_I2_S},
         {GGUF_TYPE_PQ2_0, PQ2_0_BLOCK_BYTES, PQ2_0_BLOCK_ELEMS, 0, "PQ2_0", GEIST_DTYPE_PQ2_0},
+        {GGUF_TYPE_PTQ1_0, PTQ1_0_BLOCK_BYTES, PTQ1_0_BLOCK_ELEMS, 0, "PTQ1_0", GEIST_DTYPE_CUSTOM},
 };
 static const size_t DTYPE_ROWS_N = sizeof(DTYPE_ROWS) / sizeof(DTYPE_ROWS[0]);
 

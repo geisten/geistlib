@@ -629,6 +629,9 @@ static bool q4x_meta_u64(struct gguf_ctx *g, const char *key, size_t n, uint64_t
 
 static void populate_qwen4exp(struct gguf_ctx *gguf, struct transformer_arch_state *st) {
     populate_q35(gguf, "qwen4exp", st);
+    /* A file may carry the MTP block (Ternary-Bonsai-3 does): it is not
+     * loaded, as when it comes in a file of its own. */
+    st->n_mtp_layers = 0;
     family_populate_moe(gguf, "qwen4exp", st);
     st->config.moe_n_shared = gguf_get_tensor(gguf, "blk.0.ffn_gate_inp_shexp.weight") != nullptr;
     st->config.dn_gate_sigmoid = true;
@@ -674,7 +677,7 @@ static void populate_qwen4exp(struct gguf_ctx *gguf, struct transformer_arch_sta
             rows_needed = off[h] + voc[h];
     }
     const struct gguf_tensor_t *t = gguf_get_tensor(gguf, "per_layer_token_embd.weight");
-    if (t == nullptr || t->n_dims != 2 || t->dims[0] != dim || t->dims[1] < rows_needed ||
+    if (t == nullptr || gguf_tensor_rank(t) != 2 || t->dims[0] != dim || t->dims[1] < rows_needed ||
         gguf_get_tensor(gguf, "per_layer_token_embd.scale") != nullptr /* FP8: not yet */)
         return;
     ng->ngram                    = (size_t) ngram;
@@ -690,8 +693,7 @@ static void populate_qwen4exp(struct gguf_ctx *gguf, struct transformer_arch_sta
 static bool populate_layers_qwen4exp(struct transformer_arch_state *st) {
     const struct geist_arch_config *c = &st->config;
     if (!family_moe_ok(c) || c->moe_n_shared == 0 || c->hc < 2 || c->hc > 16 || c->hc_rank == 0 ||
-        st->ngram_table == nullptr || c->ngram_layer < 0 ||
-        (size_t) c->ngram_layer >= st->n_layers || st->n_mtp_layers != 0)
+        st->ngram_table == nullptr || c->ngram_layer < 0 || (size_t) c->ngram_layer >= st->n_layers)
         return false;
     if (!populate_layers_q35(st, "qwen4exp", "expert_feed_forward_length"))
         return false;
@@ -705,6 +707,32 @@ static bool populate_layers_qwen4exp(struct transformer_arch_state *st) {
     return st->layers[c->ngram_layer].mixer == GEIST_MIXER_DELTANET;
 }
 
+/* Two projections of one input the qwen4exp converter merges, blk.N.<merged>
+ * = [a | b] by rows, or, in a file that keeps them apart (Ternary-Bonsai-3),
+ * blk.N.<a> and blk.N.<b>. */
+[[nodiscard]] static enum geist_status q4x_load_pair(struct transformer_arch_state    *st,
+                                                     struct gguf_ctx                  *gguf,
+                                                     struct transformer_layer_weights *L,
+                                                     size_t                            n_in,
+                                                     const size_t        rows[static 2],
+                                                     const char         *merged,
+                                                     const char         *a,
+                                                     const char         *b,
+                                                     struct geist_tensor views[static 2],
+                                                     struct geist_weight weights[static 2]) {
+    char name[64];
+    snprintf(name, sizeof name, "blk.%d.%s.weight", L->layer_idx, merged);
+    if (gguf_get_tensor(gguf, name) != nullptr)
+        return load_layer_row_parts(st, gguf, L, name, 2, n_in, rows, views, weights);
+    const char *const part[2] = {a, b};
+    enum geist_status s       = GEIST_OK;
+    for (size_t i = 0; i < 2 && s == GEIST_OK; i++) {
+        snprintf(name, sizeof name, "blk.%d.%s.weight", L->layer_idx, part[i]);
+        s = load_layer_matrix(st, gguf, L, name, rows[i], n_in, false, &views[i], &weights[i]);
+    }
+    return s;
+}
+
 /* One hyper-connection mixer's tensors: blk.N.hc_<which>_{norm,down_inject,up}. */
 [[nodiscard]] static enum geist_status q4x_wire_mixer(struct transformer_arch_state    *st,
                                                       struct gguf_ctx                  *gguf,
@@ -716,11 +744,14 @@ static bool populate_layers_qwen4exp(struct transformer_arch_state *st) {
     snprintf(name, sizeof name, "blk.%d.hc_%s_norm.weight", L->layer_idx, which);
     enum geist_status s = load_layer_norm(st, gguf, L, name, wide, &L->hc_norm[m]);
     if (s == GEIST_OK) {
-        snprintf(name, sizeof name, "blk.%d.hc_%s_down_inject.weight", L->layer_idx, which);
+        char merged[32], down[32], inject[32];
+        snprintf(merged, sizeof merged, "hc_%s_down_inject", which);
+        snprintf(down, sizeof down, "hc_%s_down", which);
+        snprintf(inject, sizeof inject, "hc_%s_inject", which);
         const size_t        rows[2]    = {rank, hc};
         struct geist_tensor views[2]   = {};
         struct geist_weight weights[2] = {};
-        s                 = load_layer_row_parts(st, gguf, L, name, 2, wide, rows, views, weights);
+        s = q4x_load_pair(st, gguf, L, wide, rows, merged, down, inject, views, weights);
         L->hc_down[m]     = views[0];
         L->hc_inject[m]   = views[1];
         L->hc_down_w[m]   = weights[0];
@@ -738,25 +769,24 @@ static bool populate_layers_qwen4exp(struct transformer_arch_state *st) {
 [[nodiscard]] static enum geist_status q4x_wire_deltanet(struct transformer_arch_state    *st,
                                                          struct gguf_ctx                  *gguf,
                                                          struct transformer_layer_weights *L) {
-    const size_t d         = st->d_model;
-    const size_t n_v       = st->config.dn_n_v_heads;
-    const size_t key_dim   = st->config.dn_n_k_heads * st->config.dn_head_k;
-    const size_t value_dim = n_v * st->config.dn_head_v;
-    const size_t conv_dim  = 2 * key_dim + value_dim;
-    char         name[64];
-    snprintf(name, sizeof name, "blk.%d.attn_qkv_gate.weight", L->layer_idx);
+    const size_t        d         = st->d_model;
+    const size_t        n_v       = st->config.dn_n_v_heads;
+    const size_t        key_dim   = st->config.dn_n_k_heads * st->config.dn_head_k;
+    const size_t        value_dim = n_v * st->config.dn_head_v;
+    const size_t        conv_dim  = 2 * key_dim + value_dim;
+    char                name[64];
     const size_t        qz_rows[2] = {conv_dim, value_dim};
     struct geist_tensor qz[2]      = {};
     struct geist_weight qz_w[2]    = {};
-    enum geist_status   s = load_layer_row_parts(st, gguf, L, name, 2, d, qz_rows, qz, qz_w);
+    enum geist_status   s          = q4x_load_pair(
+            st, gguf, L, d, qz_rows, "attn_qkv_gate", "attn_qkv", "attn_gate", qz, qz_w);
     if (s != GEIST_OK)
         return s;
     L->dn_qkv = qz[0], L->dn_qkv_w = qz_w[0], L->dn_z = qz[1], L->dn_z_w = qz_w[1];
-    snprintf(name, sizeof name, "blk.%d.ssm_beta_alpha.weight", L->layer_idx);
     const size_t        ba_rows[2] = {n_v, n_v};
     struct geist_tensor ba[2]      = {};
     struct geist_weight ba_w[2]    = {};
-    s = load_layer_row_parts(st, gguf, L, name, 2, d, ba_rows, ba, ba_w);
+    s = q4x_load_pair(st, gguf, L, d, ba_rows, "ssm_beta_alpha", "ssm_beta", "ssm_alpha", ba, ba_w);
     if (s != GEIST_OK)
         return s;
     L->dn_beta = ba[0], L->dn_beta_w = ba_w[0], L->dn_alpha = ba[1], L->dn_alpha_w = ba_w[1];

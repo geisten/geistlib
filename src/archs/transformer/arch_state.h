@@ -225,6 +225,10 @@ struct transformer_layer_weights {
      * 13 norms); overflowing this list is a hard load failure. */
     struct geist_buffer *bufs[40]; /* qwen4exp layer 1: ~27, ~32 with F32 widening */
     size_t               n_bufs;
+    /* Host memory of tensors that load repacked (PTQ1_0 experts as PQ2_0,
+     * load_slices): what their bufs[] entries alias, freed after them. */
+    void  *repacked[3];
+    size_t n_repacked;
 };
 
 /* One Qwen3.5 multi-token-prediction block. GGUF appends these blocks
@@ -939,9 +943,15 @@ struct transformer_arch_state {
      * rotated basis (prism.hadamard.* keys). Loaded and validated by
      * transformer_rotation_load (rotation.c); inactive for every other
      * model. signs[i] is an F32 [width] backend buffer, nullptr in
-     * sign_mode "identity". */
+     * sign_mode "identity".
+     *
+     * experts: the file folds its routed experts alone (Ternary-Bonsai-3);
+     * active is then false, the dense call sites do not rotate, and the
+     * experts' host rows do (blk_moe_ffn), with signs[i].host in place of
+     * the backend buffer. */
     struct transformer_rotation {
         bool   active;
+        bool   experts;
         bool   embed_inverse; /* token_embd stores rotated rows */
         bool   gdn_v_grouped; /* ssm_out expects grouped value heads */
         size_t block;
@@ -949,6 +959,7 @@ struct transformer_arch_state {
         struct {
             size_t               width;
             struct geist_buffer *buf;
+            float               *host; /* [width], experts only */
         } signs[8];
     } rotation;
 

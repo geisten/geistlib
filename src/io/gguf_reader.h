@@ -58,6 +58,10 @@ typedef enum {
     /* PrismML-private (Ternary-Bonsai, PrismML-Eng/llama.cpp): Q2_0 codec at
      * group 128 — fp16 scale + 32 bytes of sequential 2-bit codes. */
     GGUF_TYPE_PQ2_0 = 142,
+    /* PrismML-private: the same 128 ternary codes and fp16 scale as a PQ2_0
+     * block, base-3 packed (1.75 bpw). No kernels of its own: the experts
+     * that carry it load repacked as PQ2_0 (weight_load/layer_wiring.c). */
+    GGUF_TYPE_PTQ1_0 = 143,
 } gguf_dtype_t;
 
 /* Metadata value-type codes (mirror of llama.cpp). Exposed so callers
@@ -89,6 +93,17 @@ struct gguf_tensor_t {
     size_t       nbytes; /* total tensor size */
     const void  *data;   /* points into mmap region */
 };
+
+/* A tensor's number of dimensions without trailing ones of size 1, at
+ * least 1: some writers store every tensor with four (a [d, n] matrix as
+ * [d, n, 1, 1]), as ggml itself counts them. */
+[[nodiscard]] static inline int gguf_tensor_rank(const struct gguf_tensor_t *t) {
+    int n = t->n_dims;
+    while (n > 1 && t->dims[n - 1] == 1) {
+        n--;
+    }
+    return n;
+}
 
 struct gguf_ctx;
 
